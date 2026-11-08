@@ -46,9 +46,12 @@ def _env_var_names(prefix):
 # added/set by others, then produced reports on which secrets have been
 # updated/changed but not signed yet. enables a review/audit mechanism.
 def _create_protected(path):
-    if os.path.exists(path):
+    # 'x' (O_CREAT|O_EXCL) also refuses any symlink, dangling or not, and
+    # closes the exists()/open() race (audit INIT-SYMLINK-001).
+    try:
+        open(path, 'xb').close()
+    except FileExistsError:
         raise UsageError('Protected file already exists: %s' % path, 2)
-    open(path, 'wb').close()
     kf = KeyFile.create(path=path)
     kf.write()
     return kf

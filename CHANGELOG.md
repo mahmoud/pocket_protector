@@ -9,6 +9,12 @@ scheme (`YY.MINOR.MICRO`).
 Check this page when upgrading, we strive to keep the updates
 summarized and readable.
 
+26.4.4 (unreleased)
+-------------------
+
+* `init` creates the protected file exclusively, refusing to follow a
+  symlink (even a dangling one) at the target path (INIT-SYMLINK-001).
+
 26.4.3
 ------
 *(October 8, 2026)*
