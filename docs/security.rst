@@ -55,6 +55,12 @@ The ``protected.yaml`` file is a self-contained YAML document:
 All state PocketProtector needs to operate is included in this file. The
 file is designed for ``git diff``, ``git blame``, and ``git log``.
 
+Since 26.4.4 the loader also accepts, and preserves without interpreting,
+the keys written by 26.5's staged key rotation (``pwdkm-created``,
+``pwdkm-next`` and ``pwdkm-next-created`` under a custodian) and ``x-*``
+annotation keys at the root, under a custodian, and in a domain's
+``meta``. Every other key is still rejected. See :doc:`rotation`.
+
 ``audit-log`` entries are unauthenticated free-form strings: anyone
 with write access to ``protected.yaml`` can add, edit, or remove
 them. ``list-audit-log`` is informational only; VCS history

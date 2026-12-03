@@ -12,6 +12,25 @@ summarized and readable.
 26.4.4 (unreleased)
 -------------------
 
+* Bridge release for 26.5's post-quantum (PQ) format and staged key
+  rotation. Files in which custodians have run 26.5's
+  `pprotect rotate stage` stay readable and writable, and the staged keys
+  are preserved on every write, so readers only need 26.5 once
+  `pprotect rotate apply` has run. See the
+  [rotation notes](https://pocket-protector.readthedocs.io/en/latest/rotation.html).
+* PQ-format files are refused with a one-line upgrade message.
+* `x-*` annotation keys are preserved at the root, under custodians, and in
+  domain `meta`. Domain names starting with `x-` are now reserved.
+* `add-domain` refuses names that could not be read back (`x-*`, `meta*`,
+  `key-custodians`, `audit-log`, control characters) instead of writing a
+  broken file.
+* A protected file that does not match the format now fails with a one-line
+  error (exit 1) instead of a `SchemaError` traceback.
+* Write commands print a note that 26.5 makes legacy-format files read-only
+  until they are moved to the PQ format. `set-key-custodian-passphrase` and
+  `rekey-custodian` also note when a staged key keeps its earlier passphrase.
+* `list-audit-log` works on files that fail validation, PQ-format files
+  included.
 * `init` creates the protected file exclusively, refusing to follow a
   symlink (even a dangling one) at the target path (INIT-SYMLINK-001).
 
