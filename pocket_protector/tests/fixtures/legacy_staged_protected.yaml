@@ -1,0 +1,59 @@
+dev:
+  secret-api_key: AIK94NzNRUSTtUkwtytVYUCkdXCDmKzy4TDi6ZFbrzETr+DbIjwSWAuWp3Cr5jjQNlWVnbbcZes=
+  secret-db_password: AHnMkVvgJskR/XSrb1K3T/Km8vwCUX+pUky/Ddy0WGQiMKzLjzkNlKqbmtL7gk1w1gayRUF0gg==
+  meta:
+    public-key: AOOfA7Pkmb+4hIk8CDwkZrBhiacCznvsSjrbwFvh6+Ji
+    owners:
+      kurt@example.com: 
+        ALqShQrqxVYMM2gaCn+z1kTpnPcHZ4DVi30sCCZJSacNaeT7M8ltM5rJIUysWkivGF0If6F6TcWx+alJqNedaNIT52aqyWmL3DSaF2+82E85
+      mh@example.com: 
+        AKLcGA4AFxQGmx4FEryuXOeV9MG4UrWF/HFhB34/SGkizg70j0lBdnq86TTx/4w/EYrkra4HnZZqi0cp21ldbuOrpNjWB73Xa5MCEYnlB2e/
+ops:
+  secret-pager: AKHBwsECSXW55os5BTj9UcZN5OVQ/LYSDtuqSGX2P7FInvD7OhCVCKKo36PY8KzHYlLFN+f5mmK8UQ==
+  meta:
+    public-key: AK2jcRBAjvZJktNy2td6GqlzKbph5EGn+T0JcYuBz2BO
+    owners:
+      kurt@example.com: 
+        AHo2yat2qdWfd+f8Q2R9hjYOoWRea5QGjJ0DkEftBy9eRCrHd6Jjmr54ULzWLK+VlCuumUx0wfeDJbDuJX7ahXCW10eKx+zWkoAMQD5Xx6q6
+prod:
+  secret-token: ACcH01AaqctxKFs81TzpduC48cdJc31LgoGrb45SHDQoo30AcjcG7Sp7wvDhDdL84OmpcowsN5KLl/g=
+  meta:
+    public-key: AAeeKzKLE2aDAV0cy7hKFfFcneCK4vLbMOYqqEuoID5P
+    owners:
+      bot@example.com: 
+        ALj6NXReBOM7yCFGLd7FI+aTuogfVOp18tQyZUpcAeVAvLI4fqFxzY66DJu4zmZC+9sNTOxj64ZYfctRBrmmghA9iYwWzhLcXzACnoetmaeu
+      mh@example.com: 
+        AOMGvhAxWcddW9jyHEikOsM0IYtfYJGKgD4bG5ICfXxyXkIraJyWNYKhVOwj64N66Ms+hxmKzqhYVE2wfkM5jO6uZfHQ9TaEJkZJx2WKXLNL
+key-custodians:
+  bot@example.com:
+    pwdkm: AomtTYTcapEaU21XYkJcYrEekIYG5iAfUA/2AWMedlpVQQ8mAxDzhWI=
+    pwdkm-next: 
+      AwEAAAAAAAAAAPm4W3uWj04+UwflftJL59L0GKPbk61fkoMRhhNyQkdh085vQncPSUx5hEqTZWxum7rRFLAiqmVYFFdBtw/FByQ4Upm4XHg+GTpmtrTpnITko3ra+3qkyYgSqBx4DGPRum4jBHZ6IYg/xo+TYFKrmIJJaD7MNWh1Br16Z8dECiqjS214d13uKAEbDEKdIM3Jk6Qycn3WuZRH9mnbuwbb5JqI+LjG+w/yiYZY/GUbUjk4WwVJCSFeMMmBGhQ/UiHReccZBqoQYWOAmX2sglHFqW+Kom4TYk9Tu3UTlKnWURXsBzqlhVWalZneRF2Ew6wBFIi52a9uqkdv17PIhYQDanliYazKg0xDYq2/6CQsY5oJhS0uAjZkM0xXWxnhGINW5BURiaRR0hxDeaE6eAII5kDj9y6kvDXYq57ClGblkHWo+LEQI3P9FXVTx7wBHG3OeZlC43kp4bBy64Od5Bt9wij++bRUh2iUI4suNFnZYDzuyYPjgTa6NY1B8RBcUQu06ylNd1D3YXbZ8mphNaUZuGsQRwCF6Mf2gkd1akX4TIALjM7dhZzeSxUwwDJVXEqT7EcG4ZdUCU+Tc6kIbAUOISFaOIj+GQmGKarVQ0l1gQGSEZn3yT/OZEcjhDRdcKvmNXmoKMkTGQyECktW0agAfcSBMM8IZ4/2iHz3O1vO8wtUuyO7kncnOz8+ew3z1VRAk0BAaMgyu7qhU5qta6HpmJC5IlOKxFkjw02e8GHHQx1l4BAF5rjVsF5baQjbcCz9q8OLMSuswmSbV39cMQTHmQmPB60kBa8ArSEDWZOmE80PeTmE6kjGq8ekWpJGDD5aY3JnzGskgJvBtUdL/D5JYB12O6+OyLHxMDe8ADeHU8fz/H4WdIMN0XEBvF0CCKEdGHhElpUelgVfMiRl1ilUObHUgcJvVjSjsZisK1F9EI8SmznLYkuPN1snYHlf9Cy3m3hCw0WQBwNBPDKYILd7ckqf+WfPK8qzE0wWdQhsfJl6iEqc6Xbr5CUSVM3ItY5gnBGHsnSmpQ60OLymMxd72AhcWgHO45QpILu0kJFifFfsOHRIcyhiPEykODrN6b0XdnryipCKBVF8oVH/FixHdrUfyToWt2oAALHQobERl43fW1ZNwMc66Vo6W4cKmqI4sR+cOXLVYRTdI6HSEUsd2CB+YHeDqCbSt0e5Cl8xSCMqKzEmliw0PATuI1wjNH1uqGy+sFsT66DN+IdhuCeLk7soVcbaWsiPxMLuErCyep08UGH6/Eh5MK0zS0WHRonhnMcroUN5EaT8UDRzZsNQlT68rLchrEWdmYRyzGSUIXlRGn2/OZfXg8CCZTzrkU7qXJC8RWZJUxwzqyltug8R7G/vN0NTNL0rPF5n02I9+ofUrI6SymqUwAKjJxl8fFgrK4w6kkWHoFQc8xWfxycjVzynSFIZmxyV24Ps0l5gNr2USUDE4Snt4EITBGjiEnkd0y+CkLyXm1PIe6W0fBLwxs2/p7gE2pWhE5BqUSkXysf8Bq5OVSj8qKkN23s0GFEENDFSR0f0fIlUJqcrp5CDYjmDquQmuWpx/0MGALP2ynpZ9RJ32ViiIirDVFGpnrq9ElC5z+/lyPvKQVu+rpMKWxGhNO+3qbZiWN/6iBc1OIg9
+    pwdkm-next-created: '2026-12-03T07:17:29Z'
+  kurt@example.com:
+    pwdkm: AB9f6kMG9uAz0IfHvcicbZq32DS7ryVei/mnuWtfwSI+7yFRU/3ShQM=
+    pwdkm-next: 
+      AwABAAAAACAAAGsFvLz1tbs70cMFImE7e3VE24GXpwxP4HDFZs6TfKE1ZFCYtSTgHHGydMW5GpL3MFXNMi5R178euDbTMhfL0QtOQAQBMowgGFBjeUDXo2Q2Gw9bVWhnpT5iyU3mlU7A97JTCm/GAjUaVC9o7KMD+axooxLRYs0AF4UBNypjxHga9cUOgKz0+kZ8ISHtoQFvZ1CxlR+zyrZIgHnn+kkUNp2t03robIgysJ5geRR4Rb5WKAS2+JO+wR1nHCpSOb7t2yVtyTWkRBcnVQKFhlbA0gW0HC6vuhthd3SiuwsJ8cqPFiWJlJQK0MB1E7NGZJisxQaStWiM6sDm62BN1ZI/4MoX0EqbeiwDEsyHhaKcwwDh1WFDqX3jkEUEsXQVFjZ6lHiUopXV4ckA6EKIHDAJ+I1UEZ9U0H6c7D10QCxl5KXtASnyVD2kM6zWB8BtU3e1MSJ7CXW6RrRuto0ye4Ef07xHR3V4Ijj/Wo/onD++q5bQZcGdFsBmDFzC/HIrDHI29huR1FA9Mh37Ch10zM3SuciA8Fl00cvWB6a7GEVfwlr6LKKoQ8xZw6uw2mW49grvpVhOpybner5H4zyMF1LSl6i4YKDCMGFU4BvktMkHO2hXUjYBdqYSFaLb8gYoUjJzUJpJQT+wlnKiQG08MlC+PJPGsxzBWyv+9KUnRcxCMbFcyGzTGFIENHrKJTOitlDd6xO50ktoPHMjFTEqmqxuZ0PnZrTZqJvSVyVQ66A3syNHAzRvaxAdpQ9d8geVUMT+pBKq5AysVUdUmgfA9XZCM4tiGk/fKTEUFjQdlkq6qICXIShvUYVbupqiqIVHqpC4xM2yd10ONwOnlsGM3IBKejGKWicdqMOlYj6PxCQ0waWexDmxBmDxC1FoSoa3GzOXdGJSSlnQxn40EhjT1szNuWC/8rFXcKKTLBtEYVSQ8UmvWHyfSXAY2y6yk4KuwhXCKJS7pa3mqzpyLGWyVkM46mpcwipPYAcCx8GgglrcOpbPh3LzZ3ZfcKP9G5C7En4NWygJiGcIFSqJo7RFAa06Rqk8S8mex3LZZFEkSFqB6hS0yFq3Q8LsBxSCSl62UCpnNllWmpvoehyVNh5dObEjEnRcwmCosUtD10tBuq+UBADl4mjBNGHLAE7FKTPUUE5vhoyUS8R/FWXGkqSJvJQsggsgucIaQDMbrAXdxyVONns2SLYMR0ysfDXlVSgeWF8Qh40z050bWYYj1AxX26M6yJ+41ccIdYNOITCD4IYcFK5dMcZNLAHMfABAaadsQCmDlpMWhErCpL+1FR9/QlVh4MMSJV1u47kGiCGjoLZ3M6oKYlSSkiQvMAk7Gg8RKWCUwxCRtylbihhBFr8VtUQ82HWcLBgXZ7vuAqa7LMSz1MsSe6BONy9Z+ZWLRAs+V7eQ6ph6w5HDtryZQCSJV1NOIWNcRnFMi5DBlTzp+bJnlJih3HKh20INepp5dgLcYQDTGSxFcQCiO31tlIs+m34akiZJQAwJ+iD1yLrOElW1wQIMpEKV4irixCqHaQ1daSZg6JDjB51f91vqk3dwZbdiEHD+QcoWa2pFqQBwz2/vJWNQOnuPSahVeyyDZKBK7cbx+bb2V9gh7UvXndghU5NYNRXRYnQPn65SpU6CANUKlngE
+    pwdkm-next-created: '2026-12-03T07:17:29Z'
+  mh@example.com:
+    pwdkm: AQEAAAAAIAAAbiDalPuzR4SDzMG4gsexW/YiNAZBvGb9cnAF4pjfoahB5nS8IUeJGQ==
+    pwdkm-next: 
+      AwABAAAAACAAABjDTXIvltl6BlL3vqZLx1BQBFs+w8jf+pUYQIdmSpGmZkfJRppyxZg9uW8i67kpBkIGoctco3yF3DkAsZ3r4j0JVqjWOorMk6tLhxBGUF/n7G//uxBmN4ln9DeFgGaVAKTtNofpDLI4ohGfnHEdVhuoR4JICDATJ42QGKvciIFD9C3iyi5VSSG77EmHsrh5s3rgiS3DGLPrPCBuqXcAhkfIGB60V7x1qnOc65mbV8D3WH5LcxMymZ22gmeMtB0mATepJhP2mKP0iSm8i8lQhC9mcC9XDLe5UFXmgIzEZkG88j4aKwAR0aHXSXJ5gDzsiozAFRbvy4FGaYWexytSBsiPs4x9e0K4YA1wZYsLubIbs6wmFL3YdpVlOTn/OK06Bp6isSrRG5qvnMxqmpTbogaNuq1xijQDemCzAD2l5cfToxyMsGFXBACr05yowK19c6ef+8h8+h7Dos4cN4LqYoCNKTuUikXxZDMZFTSxAQHt4iS5UiwMBQL49qGX05mOJi7bwA7clGly2I3Axr959hcUKLbL633gNF3o+nZ1SkFn+JXZuzsycwomRRE85ocdF3li+yCKShXNBW01t3dqiQT4GpLdlaBykqe+wzx8Q0r++yKAUyanR15cu3u/pmQqIr3vsLls7HNPAVxdEierTH0egYL112j3qklbyltiMaYMQYQ6Mk2nKaxO+kDzlSCNybnUjAoJUlzsmTB2lSYSLDIKvBpi2W++VZNT+RscsARPUZ8xgsmsk6yrugupQ6PNtWfLbLeYbFSXawHj0q3V1z9wS4V2MczYVieX5wvCAS9BKSU55AtOkFvl2Q9UwoAZ4nyWHAVxmn7R6WPCkjIKGlM0gFa7Q5jHdEZ1SWUGbGMWBgtEzBM9s1POvATUYT3mcFG3d8/TCH3JCk5ZWqcmuwx1Osik+rzfhM9eNs5yFLY7ommEtQkY6AeZO2JgdAWjdTOoJiJDkblVm7GpZSiNrIhB84b3ucMomS2DSr4Qi8q8KsUj6avJSrsbRwofFxmjJbIukgf6SBReCLnptX9Uap9BxWOExblxNjFCtMHeaLTcRhjJ02hwXEevsn9Q1IsyiI1DhjNa4SfTLLbq1I9nucAzkQMpBzmsG2e4RA64AT2IecTfZh2dssEaJlC0qhgv8xfsJ0B/Wlf40EWm2BrFI1VjglRQxpZil4H7UUleIDcxhsjNaoJ96lESkS/0GwSIFxk4Yx/i+UBddQouIGSvsqHBk8qHpIVEqQH7Bz5sBiubVwUDSrKNVnXJFlt/C6i/0FEykxmznBN2MYNGGTAOmqSCRRTGBEmP5EWytYmG6iYEpiuHiB+++UatRL/VtQLoAxueElemAiGgp7A4ZD02pcACIjD9Aa+TpwYrqydg8bdbWFyZVS5MU0WEyQ8zsX0JVnKVFarnsky6uRggyAoQYc+DIjpQGZxs5CyyC50by1EE1kd0PLhvRjFjEhkpa3Kdo1xAUwg/l3482MuFKWxLQlzWkQgUxbzJVcStq5yBABZMZLSxOhPPlkKAeBIAgJGoEkzJ1y3O+sdt5KHS9yWAI01zWtyMhpznWrldC7TVeYfTeJsyROUwFZ5iZZwdOvrUh4NVFIM10xEJCv+mW7Jiik7X3tyIgTVGQL+WVAKDN0QX
+    pwdkm-next-created: '2026-12-03T07:17:29Z'
+audit-log:
+- 2026-12-03T06:11:46Z -- created
+- 2026-12-03T06:11:46Z -- created key custodian kurt@example.com
+- 2026-12-03T06:11:46Z -- created key custodian mh@example.com
+- 2026-12-03T06:11:46Z -- created raw-key custodian bot@example.com
+- 2026-12-03T06:11:46Z -- created domain dev with owner kurt@example.com
+- 2026-12-03T06:11:46Z -- kurt@example.com added owner mh@example.com to dev
+- 2026-12-03T06:11:46Z -- added secret db_password in dev
+- 2026-12-03T06:11:46Z -- added secret api_key in dev
+- 2026-12-03T06:11:46Z -- created domain prod with owner mh@example.com
+- 2026-12-03T06:11:46Z -- mh@example.com added owner bot@example.com to prod
+- 2026-12-03T06:11:46Z -- added secret token in prod
+- 2026-12-03T06:11:46Z -- created domain ops with owner kurt@example.com
+- 2026-12-03T06:11:46Z -- added secret pager in ops
+- 2026-12-03T07:17:29Z -- staged new key for kurt@example.com
+- 2026-12-03T07:17:29Z -- staged new key for mh@example.com
+- 2026-12-03T07:17:29Z -- staged new key for bot@example.com

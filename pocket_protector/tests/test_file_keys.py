@@ -1,3 +1,5 @@
+import os
+import shutil
 import tempfile
 
 import pytest
@@ -5,6 +7,37 @@ import pytest
 import schema
 
 from pocket_protector import file_keys
+
+
+# Frozen legacy-format (X25519) file: pwdkm v0 (kurt), v1 (mh), v2 (bot).
+# Generated once by the 26.4 writers; never regenerate it, since the
+# legacy writers no longer exist.
+LEGACY_FIXTURE = {
+    'path': os.path.join(os.path.dirname(__file__), 'fixtures', 'legacy_protected.yaml'),
+    'kurt': file_keys.Creds('kurt@example.com', 'kurt-legacy-pass'),
+    'mh': file_keys.Creds('mh@example.com', 'mh-legacy-pass'),
+    'bot': file_keys.Creds('bot@example.com', 'P' + '0123456789abcdef' * 4 + 'P'),
+    'owners': {'dev': ('kurt', 'mh'), 'prod': ('mh', 'bot'), 'ops': ('kurt',)},
+    'secrets': {
+        'dev': {'db_password': 'dev-db', 'api_key': 'dev-api'},
+        'prod': {'token': 'prod-token'},
+        'ops': {'pager': 'ops-pager'},
+    },
+}
+
+
+def _legacy_copy(tmp_path):
+    dest = str(tmp_path / 'protected.yaml')
+    shutil.copyfile(LEGACY_FIXTURE['path'], dest)
+    return dest
+
+
+def test_legacy_fixture_decrypts(tmp_path, _fast_crypto):
+    kf = file_keys.KeyFile.from_file(_legacy_copy(tmp_path))
+    for domain, owners in LEGACY_FIXTURE['owners'].items():
+        for owner in owners:
+            got = kf.decrypt_domain(domain, LEGACY_FIXTURE[owner])
+            assert dict(got) == LEGACY_FIXTURE['secrets'][domain]
 
 
 def test_file_keys(_fast_crypto):

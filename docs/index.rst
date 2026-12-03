@@ -67,6 +67,7 @@ server to run. See :doc:`why` for the full argument.
 
    python_usage
    security
+   rotation
 
 .. toctree::
    :maxdepth: 1

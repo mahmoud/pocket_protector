@@ -31,6 +31,22 @@ SECRET_NAME = 'secret-name'
 SECRET_VALUE = 'secrët-value'
 
 
+def test_init_refuses_dangling_symlink(tmp_path, _fast_crypto):
+    # INIT-SYMLINK-001: init must not follow a planted protected.yaml link
+    target = tmp_path / 'elsewhere'
+    link = tmp_path / 'protected.yaml'
+    try:
+        os.symlink(str(target), str(link))
+    except (OSError, NotImplementedError):
+        pytest.skip('symlinks unavailable on this platform/account')
+
+    cc = CommandChecker(cli._get_cmd(), reraise=True)
+    cc.fail_2('pprotect init --file %s' % _fwd(link),
+              input=[KURT_EMAIL, KURT_PHRASE, KURT_PHRASE])
+    assert not os.path.lexists(str(target))
+    assert os.path.islink(str(link))
+
+
 
 # _fast_crypto from conftest
 def test_cli(tmp_path, _fast_crypto):
@@ -50,7 +66,7 @@ def test_cli(tmp_path, _fast_crypto):
     res = cc.run('pprotect init --file %s' % protected_path,
                  input=[KURT_EMAIL, KURT_PHRASE, KURT_PHRASE])
     assert res.stdout == 'Adding new key custodian.\nUser email: '
-    assert res.stderr == 'Passphrase: Retype passphrase: '
+    assert res.stderr == 'Passphrase: Retype passphrase: ' + cli._LEGACY_WRITE_NOTE + '\n'
 
     # check we can only create it once
     res = cc.fail_2('pprotect init --file %s' % protected_path,

@@ -1,0 +1,47 @@
+dev:
+  secret-api_key: AIK94NzNRUSTtUkwtytVYUCkdXCDmKzy4TDi6ZFbrzETr+DbIjwSWAuWp3Cr5jjQNlWVnbbcZes=
+  secret-db_password: AHnMkVvgJskR/XSrb1K3T/Km8vwCUX+pUky/Ddy0WGQiMKzLjzkNlKqbmtL7gk1w1gayRUF0gg==
+  meta:
+    public-key: AOOfA7Pkmb+4hIk8CDwkZrBhiacCznvsSjrbwFvh6+Ji
+    owners:
+      kurt@example.com: 
+        ALqShQrqxVYMM2gaCn+z1kTpnPcHZ4DVi30sCCZJSacNaeT7M8ltM5rJIUysWkivGF0If6F6TcWx+alJqNedaNIT52aqyWmL3DSaF2+82E85
+      mh@example.com: 
+        AKLcGA4AFxQGmx4FEryuXOeV9MG4UrWF/HFhB34/SGkizg70j0lBdnq86TTx/4w/EYrkra4HnZZqi0cp21ldbuOrpNjWB73Xa5MCEYnlB2e/
+ops:
+  secret-pager: AKHBwsECSXW55os5BTj9UcZN5OVQ/LYSDtuqSGX2P7FInvD7OhCVCKKo36PY8KzHYlLFN+f5mmK8UQ==
+  meta:
+    public-key: AK2jcRBAjvZJktNy2td6GqlzKbph5EGn+T0JcYuBz2BO
+    owners:
+      kurt@example.com: 
+        AHo2yat2qdWfd+f8Q2R9hjYOoWRea5QGjJ0DkEftBy9eRCrHd6Jjmr54ULzWLK+VlCuumUx0wfeDJbDuJX7ahXCW10eKx+zWkoAMQD5Xx6q6
+prod:
+  secret-token: ACcH01AaqctxKFs81TzpduC48cdJc31LgoGrb45SHDQoo30AcjcG7Sp7wvDhDdL84OmpcowsN5KLl/g=
+  meta:
+    public-key: AAeeKzKLE2aDAV0cy7hKFfFcneCK4vLbMOYqqEuoID5P
+    owners:
+      bot@example.com: 
+        ALj6NXReBOM7yCFGLd7FI+aTuogfVOp18tQyZUpcAeVAvLI4fqFxzY66DJu4zmZC+9sNTOxj64ZYfctRBrmmghA9iYwWzhLcXzACnoetmaeu
+      mh@example.com: 
+        AOMGvhAxWcddW9jyHEikOsM0IYtfYJGKgD4bG5ICfXxyXkIraJyWNYKhVOwj64N66Ms+hxmKzqhYVE2wfkM5jO6uZfHQ9TaEJkZJx2WKXLNL
+key-custodians:
+  bot@example.com:
+    pwdkm: AomtTYTcapEaU21XYkJcYrEekIYG5iAfUA/2AWMedlpVQQ8mAxDzhWI=
+  kurt@example.com:
+    pwdkm: AB9f6kMG9uAz0IfHvcicbZq32DS7ryVei/mnuWtfwSI+7yFRU/3ShQM=
+  mh@example.com:
+    pwdkm: AQEAAAAAIAAAbiDalPuzR4SDzMG4gsexW/YiNAZBvGb9cnAF4pjfoahB5nS8IUeJGQ==
+audit-log:
+- 2026-12-03T06:11:46Z -- created
+- 2026-12-03T06:11:46Z -- created key custodian kurt@example.com
+- 2026-12-03T06:11:46Z -- created key custodian mh@example.com
+- 2026-12-03T06:11:46Z -- created raw-key custodian bot@example.com
+- 2026-12-03T06:11:46Z -- created domain dev with owner kurt@example.com
+- 2026-12-03T06:11:46Z -- kurt@example.com added owner mh@example.com to dev
+- 2026-12-03T06:11:46Z -- added secret db_password in dev
+- 2026-12-03T06:11:46Z -- added secret api_key in dev
+- 2026-12-03T06:11:46Z -- created domain prod with owner mh@example.com
+- 2026-12-03T06:11:46Z -- mh@example.com added owner bot@example.com to prod
+- 2026-12-03T06:11:46Z -- added secret token in prod
+- 2026-12-03T06:11:46Z -- created domain ops with owner kurt@example.com
+- 2026-12-03T06:11:46Z -- added secret pager in ops

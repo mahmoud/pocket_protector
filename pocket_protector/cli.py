@@ -16,7 +16,7 @@ import difflib
 from face import Command, CommandGroup, Flag, face_middleware, CommandLineError, UsageError, echo, prompt
 
 from . import __version__
-from .file_keys import KeyFile, Creds, PPError
+from .file_keys import KeyFile, Creds, PPError, read_audit_log
 
 _ANSI_FORE_RED = '\x1b[31m'
 _ANSI_FORE_GREEN = '\x1b[32m'
@@ -37,6 +37,22 @@ def _sanitize_for_terminal(text):
 
 DEFAULT_ENV_PREFIX = 'PPROTECT'
 
+_LEGACY_WRITE_NOTE = (
+    'note: pocket_protector 26.5 makes legacy-format files read-only until'
+    ' they are moved to the post-quantum (PQ) format; see'
+    ' https://pocket-protector.readthedocs.io/en/latest/rotation.html')
+
+_STAGED_KEY_NOTE = (
+    'note: %s has a staged key (pprotect rotate stage) that still uses the'
+    ' passphrase chosen when it was staged; it replaces this key at rotate'
+    ' apply. Re-run rotate stage with pocket_protector 26.5 to stage a key'
+    ' for the new passphrase.')
+
+
+def _note_staged_key(wkf, name):
+    if wkf.has_staged_key(name):
+        echo.err(_sanitize_for_terminal(_STAGED_KEY_NOTE % name))
+
 
 def _env_var_names(prefix):
     """Return (user_var, passphrase_var) for a given prefix."""
@@ -46,9 +62,16 @@ def _env_var_names(prefix):
 # added/set by others, then produced reports on which secrets have been
 # updated/changed but not signed yet. enables a review/audit mechanism.
 def _create_protected(path):
-    if os.path.exists(path):
+    # 'x' (O_CREAT|O_EXCL) refuses an existing path and closes the
+    # exists()/open() race; on POSIX that covers any symlink, dangling or
+    # not. Windows follows a dangling symlink even on an exclusive create,
+    # hence the islink check first (audit INIT-SYMLINK-001).
+    try:
+        if os.path.islink(path):
+            raise FileExistsError(path)
+        open(path, 'xb').close()
+    except FileExistsError:
         raise UsageError('Protected file already exists: %s' % path, 2)
-    open(path, 'wb').close()
     kf = KeyFile.create(path=path)
     kf.write()
     return kf
@@ -392,8 +415,11 @@ def set_key_custodian_passphrase(wkf, key_type=None):
     _check_creds(wkf, creds)
     new_passphrase = prompt.secret('New passphrase: ', confirm=True)
     if key_type == 'fast':
-        return wkf.set_key_custodian_passphrase(creds, new_passphrase, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
-    return wkf.set_key_custodian_passphrase(creds, new_passphrase)
+        ret = wkf.set_key_custodian_passphrase(creds, new_passphrase, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
+    else:
+        ret = wkf.set_key_custodian_passphrase(creds, new_passphrase)
+    _note_staged_key(wkf, creds.name)
+    return ret
 
 
 def rekey_custodian(wkf, key_type=None):
@@ -410,12 +436,16 @@ def rekey_custodian(wkf, key_type=None):
             echo('Aborting. Key was not confirmed.')
             return None
         new_creds = Creds(creds.name, new_passphrase)
-        return wkf.rekey_custodian(creds, new_creds, raw_key=True)
-    new_passphrase = prompt.secret('New passphrase: ', confirm=True)
-    new_creds = Creds(creds.name, new_passphrase)
-    if key_type == 'fast':
-        return wkf.rekey_custodian(creds, new_creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
-    return wkf.rekey_custodian(creds, new_creds)
+        ret = wkf.rekey_custodian(creds, new_creds, raw_key=True)
+    else:
+        new_passphrase = prompt.secret('New passphrase: ', confirm=True)
+        new_creds = Creds(creds.name, new_passphrase)
+        if key_type == 'fast':
+            ret = wkf.rekey_custodian(creds, new_creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
+        else:
+            ret = wkf.rekey_custodian(creds, new_creds)
+    _note_staged_key(wkf, creds.name)
+    return ret
 
 
 def rotate_domain_keys(wkf, creds):
@@ -636,10 +666,12 @@ def list_all_secrets(kf):
     return
 
 
-def list_audit_log(kf):
+def list_audit_log(file):
     'print audit log entries, one per line (informational; git history is the authoritative record)'
-    log_list = kf.get_audit_log()
-    echo('\n'.join(_sanitize_for_terminal(e) for e in log_list))
+    path = os.path.abspath(file or 'protected.yaml')
+    if not os.path.exists(path):
+        raise UsageError('Protected file not found: %s' % path, 2)
+    echo('\n'.join(_sanitize_for_terminal(e) for e in read_audit_log(path)))
     return
 
 
@@ -722,6 +754,9 @@ def mw_write_kf(next_, kf, confirm):
             sys.exit(0)
 
     modified_kf.write()
+    # every file this release writes is legacy-format (PQ files are refused
+    # at load); read commands never reach this middleware
+    echo.err(_LEGACY_WRITE_NOTE)
 
     return
 
