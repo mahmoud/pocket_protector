@@ -68,11 +68,11 @@ Constants
 
 .. data:: pocket_protector.KDF_SENSITIVE
 
-   KDF parameters for production use: ``(OPSLIMIT_SENSITIVE, MEMLIMIT_MODERATE)``.
+   KDF parameters for production use: ``(4, 268435456)`` (opslimit, memlimit in bytes).
    Approximately 0.8 seconds and 256 MB of memory. This is the default when
    creating custodians with ``--key-type hard``.
 
 .. data:: pocket_protector.KDF_INTERACTIVE
 
-   KDF parameters for development and testing: ``(OPSLIMIT_INTERACTIVE, MEMLIMIT_INTERACTIVE)``.
+   KDF parameters for development and testing: ``(2, 67108864)``.
    Approximately 0.1 seconds and 64 MB of memory. Used with ``--key-type fast``.

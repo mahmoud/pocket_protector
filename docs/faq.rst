@@ -30,7 +30,9 @@ Is it safe to commit protected.yaml?
 -------------------------------------
 
 Yes. That's the intended usage. All secret values are encrypted using
-NaCl's ``SealedBox`` (Curve25519 + XSalsa20-Poly1305). An attacker with
+HPKE with X-Wing (ML-KEM-768 + X25519), a post-quantum hybrid; files
+from earlier releases use NaCl's ``SealedBox`` (Curve25519 +
+XSalsa20-Poly1305) until migrated (see :doc:`rotation`). An attacker with
 read access to the file gets environment and secret *names*, but cannot
 decrypt any values without the correct custodian passphrase.
 

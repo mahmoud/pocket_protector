@@ -9,6 +9,21 @@ scheme (`YY.MINOR.MICRO`).
 Check this page when upgrading, we strive to keep the updates
 summarized and readable.
 
+26.5.0 (unreleased)
+-------------------
+
+* New post-quantum (PQ) file format: HPKE with X-Wing (ML-KEM-768 +
+  X25519), prompted by the 2026-12-01 NSA advisory. Files from earlier
+  releases (legacy X25519 format) stay readable but are read-only; move
+  them to the PQ format with `pprotect rotate stage` and
+  `pprotect rotate apply`. Upgrade every reader to 26.4.4 or later before
+  the first `rotate stage`, and to 26.5 before `rotate apply`. See the
+  [rotation guide](https://pocket-protector.readthedocs.io/en/latest/rotation.html).
+* New `pprotect rotate stage|status|apply|retire` for staged, asynchronous
+  key rotation with a two-key overlap until `retire`.
+* Argon2id now runs through pyca/cryptography (`cryptography>=48` is a new
+  dependency); derived keys are unchanged.
+
 26.4.4
 ------
 *(December 3, 2026)*
