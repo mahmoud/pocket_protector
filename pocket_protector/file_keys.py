@@ -687,6 +687,12 @@ class _EncryptedKeyDomain(object):
     def get_owner_names(self):
         return list(self._owners)
 
+    def without_prev_wraps(self, custodian_names):
+        'a copy without the previous-key wraps of the named custodians'
+        return attr.evolve(self, owners_prev={
+            name: wrap for name, wrap in self._owners_prev.items()
+            if name not in custodian_names})
+
     @classmethod
     def _build(cls, name, plain_secrets, owner_custodians, annotations):
         'a fresh PQ domain: new seed, secrets encrypted, seed wrapped per owner'
@@ -1147,6 +1153,172 @@ class KeyFile(object):
         return attr.evolve(
             self, domains=domains,
             log=self._new_log('rotated key for domain {}', domain_name))
+
+    # Staged key rotation. A custodian stages a next key (stage_key); once
+    # every key is staged, an owner applies (apply_rotation): fresh domain
+    # keys, every secret re-encrypted, staged keys promoted. On a PQ file,
+    # replaced keys stay usable as previous keys until retired
+    # (retire_previous_keys). The first apply on a legacy file converts it
+    # to the PQ format.
+
+    def get_custodian_key_type(self, name):
+        "'raw' or 'argon2id'"
+        return self._key_custodians[name].key.kdf_type()
+
+    def stage_key(self, creds, new_passphrase=None, raw_key=None, opslimit=None, memlimit=None):
+        '''
+        Stage a new post-quantum (PQ) key for creds' custodian, replacing
+        any earlier staged key. It takes effect at the next apply. A blank
+        new_passphrase keeps the current one (the fresh salt still makes
+        the key new); raw_key=None keeps the current key type, and unset
+        KDF params keep the current ones.
+        '''
+        custodian = self._key_custodians[creds.name]
+        slot, _ = custodian.unlock(creds)
+        if slot != 'current':
+            raise PPError('stage requires your current passphrase, not the previous one')
+        cur_key = custodian.key
+        if raw_key is None:
+            raw_key = cur_key.raw_key
+        if cur_key.raw_key and not raw_key and not new_passphrase:
+            raise PPError('choose a new passphrase when changing a raw key to a passphrase key')
+        if not raw_key and not cur_key.raw_key and opslimit is None and memlimit is None:
+            # v0 keys have None params: the module defaults, now stored explicitly
+            opslimit, memlimit = cur_key.opslimit, cur_key.memlimit
+        next_key = _CustodianKey.new(Creds(creds.name, new_passphrase or creds.passphrase),
+                                     raw_key=raw_key, opslimit=opslimit, memlimit=memlimit)
+        staged = attr.evolve(custodian, next_key=next_key, next_created=_now_str())
+        return attr.evolve(
+            self, key_custodians=_setitem(self._key_custodians, creds.name, staged),
+            log=self._new_log('staged new key for {}', creds.name))
+
+    def get_rotation_status(self):
+        '''
+        {'format': 'legacy' | 'pq',
+         'custodians': [{'name', 'key_format', 'created', 'staged_created',
+                         'previous_created'}, ...],
+         'blockers': [str, ...],
+         'dropped_at_apply': [name, ...]}
+
+        dropped_at_apply: on a legacy file, custodians with an unstaged
+        legacy key who own no domains; apply removes them, since a legacy
+        key cannot stay in a PQ-format file.
+        '''
+        is_legacy = self.is_legacy
+        custodians, unstaged, prev_blockers, dropped = [], [], [], []
+        for name in sorted(self._key_custodians):
+            kc = self._key_custodians[name]
+            custodians.append({
+                'name': name,
+                'key_format': 'pq' if kc.key.is_pq else 'legacy',
+                'created': kc.created,
+                'staged_created': kc.next_created,
+                'previous_created': kc.prev_created})
+            if is_legacy and not kc.key.is_pq and kc.next_key is None:
+                owned = sorted(self.get_custodian_domains(name))
+                if owned:
+                    unstaged.append(
+                        '%s has not staged a key and owns %s: they run `pprotect rotate stage`,'
+                        ' or an owner removes them with `pprotect rm-owner`'
+                        % (name, ', '.join(owned)))
+                else:
+                    dropped.append(name)
+            if kc.prev_key is not None:
+                prev_blockers.append('%s still has a previous key: run `pprotect rotate retire` first'
+                                     % name)
+        return {'format': 'legacy' if is_legacy else 'pq',
+                'custodians': custodians,
+                'blockers': unstaged + prev_blockers,
+                'dropped_at_apply': dropped}
+
+    def apply_rotation(self, creds_list):
+        '''
+        Rotate the whole file: promote every staged key, give every domain
+        a fresh PQ domain key, and re-encrypt every secret. creds_list must
+        cover at least one owner of every domain. On a legacy file this is
+        the conversion to the post-quantum (PQ) format.
+        '''
+        status = self.get_rotation_status()
+        if status['blockers']:
+            raise PPError('cannot apply rotation:\n  - ' + '\n  - '.join(status['blockers']))
+        was_legacy = status['format'] == 'legacy'
+
+        unlocked = collections.OrderedDict()
+        for creds in creds_list:
+            if creds.name in unlocked:
+                continue
+            slot, key = self._key_custodians[creds.name].unlock(creds)
+            if slot != 'current':
+                raise PPError('incorrect passphrase for %s' % creds.name)
+            unlocked[creds.name] = key
+
+        uncovered = [name for name, domain in self._domains.items()
+                     if not any(owner in unlocked for owner in domain.get_owner_names())]
+        if uncovered:
+            raise PPError('rotation needs credentials from an owner of: '
+                          + ', '.join(sorted(uncovered)))
+
+        plain = {}
+        for name, domain in self._domains.items():
+            owner = next(owner for owner in unlocked if owner in domain.get_owner_names())
+            domain_key, _ = domain._unlock_with(owner, 'current', unlocked[owner])
+            plain[name] = domain._decrypt_all(domain_key)
+
+        custodians, promoted = {}, []
+        for name, kc in self._key_custodians.items():
+            if kc.next_key is not None:
+                # a legacy key is never kept as a previous key
+                keep = kc.key.is_pq
+                kc = attr.evolve(
+                    kc, key=kc.next_key, created=kc.next_created,
+                    next_key=None, next_created=None,
+                    prev_key=kc.key if keep else None,
+                    prev_created=kc.created if keep else None)
+                promoted.append(name)
+            custodians[name] = kc
+
+        result = self
+        if was_legacy:
+            for name in status['dropped_at_apply']:
+                del custodians[name]
+                result = attr.evolve(result, log=result._new_log(
+                    'removed unstaged key custodian {} (legacy key, owned no domains)', name))
+
+        domains = {name: domain.rekeyed(plain[name], custodians)
+                   for name, domain in self._domains.items()}
+        result = attr.evolve(
+            result, key_custodians=custodians, domains=domains,
+            log=result._new_log('applied key rotation (domains: {}; promoted keys: {})',
+                                ', '.join(sorted(domains)) or 'none',
+                                ', '.join(sorted(promoted)) or 'none'))
+        if was_legacy:
+            result = attr.evolve(result, log=result._new_log(
+                'converted to post-quantum (PQ) format'))
+        return result
+
+    def retire_previous_keys(self, names=None):
+        '''
+        Delete previous custodian keys and their domain wraps, ending the
+        overlap after an apply. names=None retires every previous key.
+        '''
+        if names is None:
+            names = sorted(name for name, kc in self._key_custodians.items()
+                           if kc.prev_key is not None)
+            if not names:
+                raise PPError('no previous keys to retire')
+        custodians = dict(self._key_custodians)
+        for name in names:
+            kc = self._key_custodians[name]
+            if kc.prev_key is None:
+                raise PPError('%s has no previous key' % name)
+            custodians[name] = attr.evolve(kc, prev_key=None, prev_created=None)
+        result = attr.evolve(
+            self, key_custodians=custodians,
+            domains={name: domain.without_prev_wraps(names)
+                     for name, domain in self._domains.items()})
+        for name in names:
+            result = attr.evolve(result, log=result._new_log('retired previous key for {}', name))
+        return result
 
     def truncate_audit_log(self, max_keep):
         max_keep = int(max_keep)

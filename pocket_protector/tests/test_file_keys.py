@@ -141,6 +141,111 @@ def test_pq_secret_ciphertext_bound_to_name(tmp_path, _fast_crypto):
         kf.decrypt_domain('dev', LEGACY_FIXTURE['kurt'])
 
 
+MH_PQ = file_keys.Creds('mh@example.com', 'mh-pq-pass')
+
+
+def _reload(kf):
+    return file_keys.KeyFile.from_contents_and_path(kf.get_contents(), kf.path)
+
+
+def _staged_legacy(tmp_path):
+    'the legacy fixture with everyone staged: kurt same passphrase, mh new, bot raw kept'
+    fx = LEGACY_FIXTURE
+    kf = file_keys.KeyFile.from_file(_legacy_copy(tmp_path))
+    kf = kf.stage_key(fx['kurt'])
+    kf = kf.stage_key(fx['mh'], new_passphrase=MH_PQ.passphrase)
+    kf = kf.stage_key(fx['bot'])
+    return _reload(kf)
+
+
+def test_legacy_to_pq_migration(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    staged = _staged_legacy(tmp_path)
+    assert staged.is_legacy
+    assert staged.get_rotation_status()['blockers'] == []
+    applied = staged.apply_rotation([fx['kurt'], fx['mh']])
+
+    reloaded = _reload(applied)
+    assert not reloaded.is_legacy
+    data = _yaml_load(applied.get_contents())
+    for custodian in data['key-custodians'].values():
+        assert base64.b64decode(custodian['pwdkm'])[0] == 3
+        assert custodian['pwdkm-created']
+        assert 'pwdkm-next' not in custodian and 'pwdkm-prev' not in custodian
+    for domain in fx['owners']:
+        meta = data[domain]['meta']
+        blobs = ([meta['public-key']] + list(meta['owners'].values())
+                 + [v for k, v in data[domain].items() if k.startswith('secret-')])
+        assert all(base64.b64decode(blob)[0] == 3 for blob in blobs)
+        assert 'owners-prev' not in meta
+
+    post_apply = {'kurt': fx['kurt'], 'mh': MH_PQ, 'bot': fx['bot']}
+    for domain, owners in fx['owners'].items():
+        for owner in owners:
+            got = reloaded.decrypt_domain(domain, post_apply[owner])
+            assert dict(got) == fx['secrets'][domain]
+    assert not reloaded.check_creds(fx['mh'])
+    assert reloaded.get_audit_log()[-1].endswith('converted to post-quantum (PQ) format')
+
+
+def test_apply_blocked_until_everyone_staged(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    kf = file_keys.KeyFile.from_file(_legacy_copy(tmp_path))
+    kf = kf.stage_key(fx['kurt']).stage_key(fx['mh'], new_passphrase=MH_PQ.passphrase)
+    blockers = kf.get_rotation_status()['blockers']
+    assert len(blockers) == 1
+    assert blockers[0].startswith('bot@example.com has not staged a key and owns prod')
+    with pytest.raises(file_keys.PPError, match='bot@example.com'):
+        kf.apply_rotation([fx['kurt'], fx['mh']])
+
+    kf = kf.rm_owner('prod', fx['bot'].name)
+    status = kf.get_rotation_status()
+    assert status['blockers'] == []
+    assert status['dropped_at_apply'] == ['bot@example.com']
+    applied = _reload(kf.apply_rotation([fx['kurt'], fx['mh']]))
+    names = [c['name'] for c in applied.get_rotation_status()['custodians']]
+    assert names == ['kurt@example.com', 'mh@example.com']
+    assert dict(applied.decrypt_domain('prod', MH_PQ)) == fx['secrets']['prod']
+
+
+def test_apply_requires_owner_coverage(tmp_path, _fast_crypto):
+    kf = _staged_legacy(tmp_path)
+    with pytest.raises(file_keys.PPError,
+                       match='rotation needs credentials from an owner of: prod$'):
+        kf.apply_rotation([LEGACY_FIXTURE['kurt']])
+
+
+def test_pq_rotation_overlap_and_retire(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    migrated = _staged_legacy(tmp_path).apply_rotation([fx['kurt'], fx['mh']])
+    mh_2 = file_keys.Creds(MH_PQ.name, 'mh-pq-2')
+    kf = migrated.stage_key(MH_PQ, new_passphrase=mh_2.passphrase)
+    kf = _reload(kf.apply_rotation([fx['kurt'], MH_PQ]))
+
+    for creds in (MH_PQ, mh_2):
+        for domain in ('dev', 'prod'):
+            assert dict(kf.decrypt_domain(domain, creds)) == fx['secrets'][domain]
+    with pytest.raises(file_keys.PPError, match='current passphrase, not the previous'):
+        kf.stage_key(MH_PQ)
+
+    status = kf.get_rotation_status()
+    assert status['blockers'] == [
+        'mh@example.com still has a previous key: run `pprotect rotate retire` first']
+    with pytest.raises(file_keys.PPError, match='cannot apply rotation'):
+        kf.apply_rotation([fx['kurt'], mh_2])
+
+    with pytest.raises(file_keys.PPError, match='kurt@example.com has no previous key'):
+        kf.retire_previous_keys([fx['kurt'].name])
+    retired = _reload(kf.retire_previous_keys([MH_PQ.name]))
+    assert not retired.check_creds(MH_PQ)
+    assert retired.check_creds(mh_2)
+    assert dict(retired.decrypt_domain('prod', mh_2)) == fx['secrets']['prod']
+    contents = retired.get_contents()
+    assert 'owners-prev' not in contents and 'pwdkm-prev' not in contents
+    with pytest.raises(file_keys.PPError, match='no previous keys to retire'):
+        retired.retire_previous_keys()
+
+
 def test_file_keys(_fast_crypto):
     bob_creds = file_keys.Creds('bob@example.com', 'super-secret')
     alice_creds = file_keys.Creds('alice@example.com', 'super-duper-secret')
@@ -823,3 +928,20 @@ def test_oversized_contents_rejected(tmp_path, monkeypatch):
     big.write_text('x' * 101, encoding='utf8')
     with pytest.raises(file_keys.PPError, match='exceed'):
         file_keys.KeyFile.from_file(str(big))
+
+
+def test_passphrase_change_keeps_staged_key(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    kf = _staged_legacy(tmp_path).apply_rotation([fx['kurt'], fx['mh']])
+    assert not kf.has_staged_key(MH_PQ.name)
+    kf = kf.stage_key(MH_PQ, new_passphrase='mh-staged')
+    staged = _yaml_load(kf.get_contents())['key-custodians'][MH_PQ.name]['pwdkm-next']
+    mh_now = file_keys.Creds(MH_PQ.name, 'mh-now')
+    kf = _reload(kf.set_key_custodian_passphrase(MH_PQ, mh_now.passphrase))
+    assert kf.has_staged_key(MH_PQ.name)
+    assert _yaml_load(kf.get_contents())['key-custodians'][MH_PQ.name]['pwdkm-next'] == staged
+    assert dict(kf.decrypt_domain('prod', mh_now)) == fx['secrets']['prod']
+    # the staged key, with the passphrase it was staged with, takes over at apply
+    applied = _reload(kf.apply_rotation([fx['kurt'], mh_now]))
+    mh_staged = file_keys.Creds(MH_PQ.name, 'mh-staged')
+    assert dict(applied.decrypt_domain('prod', mh_staged)) == fx['secrets']['prod']
