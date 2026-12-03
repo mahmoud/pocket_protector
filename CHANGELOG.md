@@ -9,8 +9,9 @@ scheme (`YY.MINOR.MICRO`).
 Check this page when upgrading, we strive to keep the updates
 summarized and readable.
 
-26.4.4 (unreleased)
--------------------
+26.4.4
+------
+*(December 3, 2026)*
 
 * Bridge release for 26.5's post-quantum (PQ) format and staged key
   rotation. Files in which custodians have run 26.5's

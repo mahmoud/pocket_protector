@@ -1,2 +1,2 @@
-__version__ = '26.4.4dev'
+__version__ = '26.4.4'
 from .file_keys import KeyFile, Creds, PPError, KDF_SENSITIVE, KDF_INTERACTIVE
