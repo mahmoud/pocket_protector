@@ -37,11 +37,6 @@ def _sanitize_for_terminal(text):
 
 DEFAULT_ENV_PREFIX = 'PPROTECT'
 
-_LEGACY_WRITE_NOTE = (
-    'note: pocket_protector 26.5 makes legacy-format files read-only until'
-    ' they are moved to the post-quantum (PQ) format; see'
-    ' https://pocket-protector.readthedocs.io/en/latest/rotation.html')
-
 _STAGED_KEY_NOTE = (
     'note: %s has a staged key (pprotect rotate stage) that still uses the'
     ' passphrase chosen when it was staged; it replaces this key at rotate'
@@ -754,9 +749,6 @@ def mw_write_kf(next_, kf, confirm):
             sys.exit(0)
 
     modified_kf.write()
-    # every file this release writes is legacy-format (PQ files are refused
-    # at load); read commands never reach this middleware
-    echo.err(_LEGACY_WRITE_NOTE)
 
     return
 
