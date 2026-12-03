@@ -307,3 +307,106 @@ def test_read_audit_log_ignores_schema(tmp_path):
     not_a_file.write_text('- just a list\n', encoding='utf8')
     with pytest.raises(file_keys.PPError, match='no audit-log list'):
         file_keys.read_audit_log(str(not_a_file))
+
+
+def _write_mutated_staged(tmp_path, mutate):
+    path = tmp_path / 'protected.yaml'
+    path.write_text(_mutated_staged(mutate), encoding='utf8')
+    return str(path)
+
+
+def test_cli_writes_keep_staged_keys_and_warn(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    cc = _cc(tmp_path, kurt)
+    for argv, cmd_input in (
+            (['pprotect', 'add-secret'], ['dev', 'bridge_secret', 'bridge-value']),
+            (['pprotect', 'rm-owner'], ['dev', mh.name])):
+        res = cc.run(argv, input=cmd_input)
+        assert _custodian_section(_text(path)) == _custodian_section(_text(STAGED_PATH))
+        assert res.stderr.endswith(cli._LEGACY_WRITE_NOTE + '\n')
+        assert ('note: pocket_protector 26.5 makes legacy-format files read-only'
+                in res.stderr)
+
+    res = cc.run(['pprotect', 'decrypt-domain', '--secret', 'bridge_secret', 'dev'])
+    assert res.stdout == 'bridge-value\n'
+
+
+def test_cli_reads_do_not_warn(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    cc = _cc(tmp_path, mh)
+    for argv in (['decrypt-domain', 'dev'], ['list-domains'],
+                 ['list-domain-secrets', 'dev'], ['list-all-secrets'],
+                 ['list-user-secrets'], ['list-audit-log']):
+        res = cc.run(['pprotect'] + argv)
+        assert '26.5' not in res.stderr, argv
+
+    # mh, not kurt: the subprocess does not get _fast_crypto, and mh's
+    # pwdkm v1 stores its own KDF cost
+    env = {**os.environ, 'PPROTECT_USER': mh.name, 'PPROTECT_PASSPHRASE': mh.passphrase}
+    result = subprocess.run(
+        ['pprotect', 'exec', '--non-interactive', '--domain', 'dev', '--file', path,
+         '--', sys.executable, '-c', 'import os; print(os.environ["api_key"])'],
+        capture_output=True, text=True, env=env)
+    assert result.returncode == 0, 'stderr: %s' % result.stderr
+    assert result.stdout == 'dev-api\n'
+    assert '26.5' not in result.stderr
+
+
+def test_cli_failed_write_does_not_warn(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    res = _cc(tmp_path, kurt).fail_1(['pprotect', 'add-secret'],
+                                     input=['dev', 'api_key', 'dup'])  # secret exists
+    assert '26.5' not in res.stderr
+    assert _text(path) == _text(STAGED_PATH)
+
+
+def test_cli_pq_file_refused(tmp_path):
+    path = _copy(PQ_PATH, tmp_path)
+    value_file = tmp_path / 'value.txt'
+    value_file.write_text('v', encoding='utf8')
+    cc = _cc(tmp_path, kurt)
+    for argv in (['list-domains'], ['decrypt-domain', 'dev'],
+                 ['add-secret', '--domain', 'dev', '--secret-name', 'x',
+                  '--from-file', str(value_file)]):
+        res = cc.fail_1(['pprotect'] + argv)
+        assert "pip install 'pocket_protector>=26.5'" in res.stderr, argv
+        assert 'Traceback' not in res.stderr
+        assert _text(path) == _text(PQ_PATH)
+
+    res = cc.run(['pprotect', 'list-audit-log'])
+    assert res.stdout.splitlines()[-1].endswith('converted to post-quantum (PQ) format')
+
+
+def test_cli_unknown_key_is_clean_error(tmp_path):
+    _write_mutated_staged(
+        tmp_path, _set('key-custodians', kurt.name, 'pwdkm-future', 'abc'))
+    res = _cc(tmp_path).fail_1(['pprotect', 'list-domains'])
+    assert 'does not match the protected file format' in res.stderr
+
+
+def test_cli_passphrase_change_notes_staged_key(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    staged = _load(_text(STAGED_PATH))['key-custodians']
+    cc = _cc(tmp_path)
+    change_mh = dict(input=[mh.name, mh.passphrase, 'mh-new', 'mh-new'])
+
+    res = cc.run('pprotect set-key-custodian-passphrase', **change_mh)
+    assert 'mh@example.com has a staged key' in res.stderr
+    written = _load(_text(path))['key-custodians'][mh.name]
+    assert written['pwdkm'] != staged[mh.name]['pwdkm']
+    assert written['pwdkm-next'] == staged[mh.name]['pwdkm-next']
+
+    res = cc.run('pprotect rekey-custodian',
+                 input=[kurt.name, kurt.passphrase, 'kurt-new', 'kurt-new'])
+    assert 'kurt@example.com has a staged key' in res.stderr
+
+    shutil.copyfile(LEGACY_FIXTURE['path'], path)  # no staged keys
+    res = cc.run('pprotect set-key-custodian-passphrase', **change_mh)
+    assert 'staged key' not in res.stderr
+
+
+def test_cli_add_domain_reserved_name(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    res = _cc(tmp_path, kurt).fail_1(['pprotect', 'add-domain'], input=['x-ray'])
+    assert 'reserved for annotations' in res.stderr
+    assert _text(path) == _text(STAGED_PATH)

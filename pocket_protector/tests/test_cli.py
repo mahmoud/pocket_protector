@@ -66,7 +66,7 @@ def test_cli(tmp_path, _fast_crypto):
     res = cc.run('pprotect init --file %s' % protected_path,
                  input=[KURT_EMAIL, KURT_PHRASE, KURT_PHRASE])
     assert res.stdout == 'Adding new key custodian.\nUser email: '
-    assert res.stderr == 'Passphrase: Retype passphrase: '
+    assert res.stderr == 'Passphrase: Retype passphrase: ' + cli._LEGACY_WRITE_NOTE + '\n'
 
     # check we can only create it once
     res = cc.fail_2('pprotect init --file %s' % protected_path,

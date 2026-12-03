@@ -37,6 +37,22 @@ def _sanitize_for_terminal(text):
 
 DEFAULT_ENV_PREFIX = 'PPROTECT'
 
+_LEGACY_WRITE_NOTE = (
+    'note: pocket_protector 26.5 makes legacy-format files read-only until'
+    ' they are moved to the post-quantum (PQ) format; see'
+    ' https://pocket-protector.readthedocs.io/en/latest/rotation.html')
+
+_STAGED_KEY_NOTE = (
+    'note: %s has a staged key (pprotect rotate stage) that still uses the'
+    ' passphrase chosen when it was staged; it replaces this key at rotate'
+    ' apply. Re-run rotate stage with pocket_protector 26.5 to stage a key'
+    ' for the new passphrase.')
+
+
+def _note_staged_key(wkf, name):
+    if wkf.has_staged_key(name):
+        echo.err(_sanitize_for_terminal(_STAGED_KEY_NOTE % name))
+
 
 def _env_var_names(prefix):
     """Return (user_var, passphrase_var) for a given prefix."""
@@ -395,8 +411,11 @@ def set_key_custodian_passphrase(wkf, key_type=None):
     _check_creds(wkf, creds)
     new_passphrase = prompt.secret('New passphrase: ', confirm=True)
     if key_type == 'fast':
-        return wkf.set_key_custodian_passphrase(creds, new_passphrase, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
-    return wkf.set_key_custodian_passphrase(creds, new_passphrase)
+        ret = wkf.set_key_custodian_passphrase(creds, new_passphrase, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
+    else:
+        ret = wkf.set_key_custodian_passphrase(creds, new_passphrase)
+    _note_staged_key(wkf, creds.name)
+    return ret
 
 
 def rekey_custodian(wkf, key_type=None):
@@ -413,12 +432,16 @@ def rekey_custodian(wkf, key_type=None):
             echo('Aborting. Key was not confirmed.')
             return None
         new_creds = Creds(creds.name, new_passphrase)
-        return wkf.rekey_custodian(creds, new_creds, raw_key=True)
-    new_passphrase = prompt.secret('New passphrase: ', confirm=True)
-    new_creds = Creds(creds.name, new_passphrase)
-    if key_type == 'fast':
-        return wkf.rekey_custodian(creds, new_creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
-    return wkf.rekey_custodian(creds, new_creds)
+        ret = wkf.rekey_custodian(creds, new_creds, raw_key=True)
+    else:
+        new_passphrase = prompt.secret('New passphrase: ', confirm=True)
+        new_creds = Creds(creds.name, new_passphrase)
+        if key_type == 'fast':
+            ret = wkf.rekey_custodian(creds, new_creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
+        else:
+            ret = wkf.rekey_custodian(creds, new_creds)
+    _note_staged_key(wkf, creds.name)
+    return ret
 
 
 def rotate_domain_keys(wkf, creds):
@@ -727,6 +750,9 @@ def mw_write_kf(next_, kf, confirm):
             sys.exit(0)
 
     modified_kf.write()
+    # every file this release writes is legacy-format (PQ files are refused
+    # at load); read commands never reach this middleware
+    echo.err(_LEGACY_WRITE_NOTE)
 
     return
 
