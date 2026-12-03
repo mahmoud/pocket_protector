@@ -16,7 +16,7 @@ import difflib
 from face import Command, CommandGroup, Flag, face_middleware, CommandLineError, UsageError, echo, prompt
 
 from . import __version__
-from .file_keys import KeyFile, Creds, PPError
+from .file_keys import KeyFile, Creds, PPError, read_audit_log
 
 _ANSI_FORE_RED = '\x1b[31m'
 _ANSI_FORE_GREEN = '\x1b[32m'
@@ -639,10 +639,12 @@ def list_all_secrets(kf):
     return
 
 
-def list_audit_log(kf):
+def list_audit_log(file):
     'print audit log entries, one per line (informational; git history is the authoritative record)'
-    log_list = kf.get_audit_log()
-    echo('\n'.join(_sanitize_for_terminal(e) for e in log_list))
+    path = os.path.abspath(file or 'protected.yaml')
+    if not os.path.exists(path):
+        raise UsageError('Protected file not found: %s' % path, 2)
+    echo('\n'.join(_sanitize_for_terminal(e) for e in read_audit_log(path)))
     return
 
 

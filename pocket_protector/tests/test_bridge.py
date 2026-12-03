@@ -233,3 +233,77 @@ def test_add_domain_near_reserved_names_read_back(tmp_path):
         kf = kf.add_domain(name, kurt.name)
     reloaded = file_keys.KeyFile.from_contents_and_path(kf.get_contents(), path)
     assert set(names) <= set(reloaded.get_domain_names())
+
+
+# a base64 object whose version byte is 3: what every PQ object starts with
+_V3 = base64.b64encode(b'\x03' + b'\x00' * 40).decode()
+
+
+def test_pq_file_refused_api(tmp_path):
+    path = _copy(PQ_PATH, tmp_path)
+    with pytest.raises(file_keys.PPError) as exc:
+        file_keys.KeyFile.from_file(path)
+    assert str(exc.value) == (
+        "%s uses the post-quantum (PQ) format written by pocket_protector 26.5.0"
+        " or later; upgrade to read it: pip install 'pocket_protector>=26.5'" % path)
+
+
+def _promote_staged_key(data):
+    custodian = data['key-custodians'][kurt.name]
+    custodian['pwdkm'] = custodian['pwdkm-next']
+
+
+def _add_prev_key(data):
+    custodian = data['key-custodians'][kurt.name]
+    custodian['pwdkm-prev'] = custodian['pwdkm-next']
+
+
+@pytest.mark.parametrize('mutate', [
+    _promote_staged_key,
+    _add_prev_key,
+    _set('key-custodians', kurt.name, 'pwdkm-prev-created', '2026-01-01T00:00:00Z'),
+    _set('dev', 'meta', 'owners-prev', {}),
+    _set('dev', 'meta', 'public-key', _V3),
+    _set('dev', 'meta', 'owners', mh.name, _V3),
+    _set('dev', 'secret-api_key', _V3),
+], ids=['pwdkm', 'pwdkm-prev', 'pwdkm-prev-created', 'owners-prev', 'public-key',
+        'owner-wrap', 'secret'])
+def test_pq_markers_refused(tmp_path, mutate):
+    with pytest.raises(file_keys.PPError,
+                       match=r'post-quantum \(PQ\) format written by pocket_protector 26\.5\.0'):
+        file_keys.KeyFile.from_contents_and_path(
+            _mutated_staged(mutate), str(tmp_path / 'protected.yaml'))
+
+
+def test_staged_keys_are_not_pq_markers(tmp_path):
+    staged = _load(_text(STAGED_PATH))['key-custodians']
+    assert all(file_keys._is_pq_object(kc['pwdkm-next']) for kc in staged.values())
+    assert file_keys.KeyFile.from_file(_copy(STAGED_PATH, tmp_path))
+
+
+@pytest.mark.parametrize('contents', [
+    '- a\n',
+    'key-custodians: [1, 2]\naudit-log: []\n',
+    'audit-log: []\nkey-custodians: {a: 1}\ndev: [1]\n',
+])
+def test_pq_detection_tolerates_malformed(tmp_path, contents):
+    # PPError from the schema, never AttributeError / TypeError from detection
+    with pytest.raises(file_keys.PPError, match='does not match the protected file format'):
+        file_keys.KeyFile.from_contents_and_path(contents, str(tmp_path / 'protected.yaml'))
+
+
+def test_read_audit_log_ignores_schema(tmp_path):
+    pq_log = file_keys.read_audit_log(_copy(PQ_PATH, tmp_path))
+    assert pq_log[-1].endswith('converted to post-quantum (PQ) format')
+
+    unknown = tmp_path / 'unknown.yaml'
+    unknown.write_text(_mutated_staged(
+        _set('key-custodians', kurt.name, 'pwdkm-future', 'abc')), encoding='utf8')
+    with pytest.raises(file_keys.PPError):
+        file_keys.KeyFile.from_file(str(unknown))
+    assert file_keys.read_audit_log(str(unknown)) == _load(_text(STAGED_PATH))['audit-log']
+
+    not_a_file = tmp_path / 'list.yaml'
+    not_a_file.write_text('- just a list\n', encoding='utf8')
+    with pytest.raises(file_keys.PPError, match='no audit-log list'):
+        file_keys.read_audit_log(str(not_a_file))

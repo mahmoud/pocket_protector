@@ -214,6 +214,56 @@ def _encode(raw):
     return base64.b64encode(b'\0' + raw).decode('utf8')
 
 
+_PQ_FORMAT_MSG = ("{path} uses the post-quantum (PQ) format written by"
+                  " pocket_protector 26.5.0 or later; upgrade to read it:"
+                  " pip install 'pocket_protector>=26.5'")
+
+
+def _is_pq_object(b64):
+    'whether a base64 object string starts with the post-quantum (PQ) version byte, 3'
+    try:
+        return isinstance(b64, str) and base64.b64decode(b64[:4])[:1] == b'\x03'
+    except ValueError:  # binascii.Error: not base64; left to the schema and parsers
+        return False
+
+
+def _uses_pq_format(contents):
+    '''
+    Whether loaded, not yet validated, file contents hold anything only
+    pocket_protector 26.5+ writes once `rotate apply` has run: post-quantum
+    (PQ) objects (version byte 3) or previous-key fields. A staged key
+    (pwdkm-next) is not a marker: legacy files carry those. Accepts any
+    shape; malformed input is the schema's to reject.
+    '''
+    if not isinstance(contents, dict):
+        return False
+    custodians = contents.get('key-custodians')
+    if isinstance(custodians, dict):
+        for custodian in custodians.values():
+            if not isinstance(custodian, dict):
+                continue
+            if ('pwdkm-prev' in custodian or 'pwdkm-prev-created' in custodian
+                    or _is_pq_object(custodian.get('pwdkm'))):
+                return True
+    for name, domain in contents.items():
+        if (name in ('key-custodians', 'audit-log') or not isinstance(domain, dict)
+                or (isinstance(name, str) and name.startswith('x-'))):
+            continue
+        blobs = [val for key, val in domain.items()
+                 if isinstance(key, str) and key.startswith('secret-')]
+        meta = domain.get('meta')
+        if isinstance(meta, dict):
+            if 'owners-prev' in meta:
+                return True
+            blobs.append(meta.get('public-key'))
+            owners = meta.get('owners')
+            if isinstance(owners, dict):
+                blobs.extend(owners.values())
+        if any(_is_pq_object(blob) for blob in blobs):
+            return True
+    return False
+
+
 @attr.s(frozen=True)
 class _KeyCustodian(object):
     '''
@@ -560,12 +610,7 @@ class KeyFile(object):
     @classmethod
     def from_file(cls, path):
         'create a new KeyFile from path'
-        with open(path, 'rb') as file:
-            raw = file.read(MAX_FILE_BYTES + 1)
-        if len(raw) > MAX_FILE_BYTES:
-            raise PPError('protected file at %s exceeds %d bytes; refusing to load'
-                          % (path, MAX_FILE_BYTES))
-        return cls.from_contents_and_path(raw.decode('utf8'), path)
+        return cls.from_contents_and_path(_read_limited(path).decode('utf8'), path)
 
     @classmethod
     def _check_yaml_safety(cls, contents):
@@ -592,6 +637,8 @@ class KeyFile(object):
                           % MAX_FILE_BYTES)
         cls._check_yaml_safety(bytes)
         contents = cls._yaml.load(bytes)
+        if _uses_pq_format(contents):
+            raise PPError(_PQ_FORMAT_MSG.format(path=path))
         try:
             _FILE_SCHEMA.validate(contents)
         except schema.SchemaError as se:
@@ -886,3 +933,26 @@ class KeyFile(object):
         msg = 'truncated %s audit log entries' % (len(self._log) - max_keep)
         new_log = [msg] + self._log[-max_keep:]
         return attr.evolve(self, log=new_log)
+
+
+def _read_limited(path):
+    with open(path, 'rb') as file:
+        raw = file.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        raise PPError('protected file at %s exceeds %d bytes; refusing to load'
+                      % (path, MAX_FILE_BYTES))
+    return raw
+
+
+def read_audit_log(path):
+    '''
+    Return the audit-log entries of the protected file at path without
+    schema validation or key parsing, so the log stays readable on files
+    this release cannot otherwise load (e.g. newer formats).
+    '''
+    contents = _read_limited(path).decode('utf8')
+    KeyFile._check_yaml_safety(contents)
+    data = KeyFile._yaml.load(contents)
+    if not isinstance(data, dict) or not isinstance(data.get('audit-log'), list):
+        raise PPError('no audit-log list in %s' % path)
+    return [str(entry) for entry in data['audit-log']]
