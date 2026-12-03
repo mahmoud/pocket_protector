@@ -1,0 +1,235 @@
+"""26.4.4 bridge: legacy files carrying pocket_protector 26.5 staged-rotation
+keys stay readable and writable; post-quantum (PQ) files are refused cleanly."""
+import base64
+import copy
+import os
+import shutil
+import subprocess
+import sys
+from io import StringIO
+
+import pytest
+from face import CommandChecker
+
+from pocket_protector import cli, file_keys
+from pocket_protector.tests.test_file_keys import LEGACY_FIXTURE
+
+pytestmark = pytest.mark.usefixtures('_fast_crypto')
+
+_FIXTURES = os.path.join(os.path.dirname(__file__), 'fixtures')
+# legacy_protected.yaml after 26.5's `rotate stage` for all three custodians
+# (staged passphrases: kurt unchanged, mh 'mh-pq-pass', bot raw key unchanged).
+# Current keys and secrets are those of LEGACY_FIXTURE. Never regenerate.
+STAGED_PATH = os.path.join(_FIXTURES, 'legacy_staged_protected.yaml')
+# the staged file after 26.5's `rotate apply`: PQ format. Never regenerate.
+PQ_PATH = os.path.join(_FIXTURES, 'pq_migrated_protected.yaml')
+
+kurt, mh, bot = LEGACY_FIXTURE['kurt'], LEGACY_FIXTURE['mh'], LEGACY_FIXTURE['bot']
+
+
+def _copy(src, tmp_path):
+    dest = str(tmp_path / 'protected.yaml')
+    shutil.copyfile(src, dest)
+    return dest
+
+
+def _text(path):
+    # text mode on purpose: a Windows checkout may hold CRLF fixtures
+    with open(path, encoding='utf8') as f:
+        return f.read()
+
+
+def _custodian_section(text):
+    return text[text.index('\nkey-custodians:\n'):text.index('\naudit-log:\n')]
+
+
+def _load(text):
+    return file_keys.KeyFile._yaml.load(text)
+
+
+def _dump(data):
+    stream = StringIO()
+    file_keys.KeyFile._yaml.dump(data, stream)
+    return stream.getvalue()
+
+
+def _cc(tmp_path, creds=None):
+    env = None
+    if creds:
+        env = {'PPROTECT_USER': creds.name, 'PPROTECT_PASSPHRASE': creds.passphrase}
+    # reraise=True: any exception other than SystemExit fails the test,
+    # which is what proves "no traceback"
+    return CommandChecker(cli._get_cmd(), chdir=str(tmp_path), env=env, reraise=True)
+
+
+def _set(*path_and_value):
+    'a mutation of parsed file data: set data[path[0]]...[path[-1]] = value'
+    *path, key, value = path_and_value
+
+    def mutate(data):
+        target = data
+        for part in path:
+            target = target[part]
+        target[key] = value
+    return mutate
+
+
+def _mutated_staged(mutate):
+    'text of the staged fixture with mutate applied to its parsed data'
+    data = _load(_text(STAGED_PATH))
+    mutate(data)
+    return _dump(data)
+
+
+def test_staged_fixture_decrypts(tmp_path):
+    kf = file_keys.KeyFile.from_file(_copy(STAGED_PATH, tmp_path))
+    for domain, owners in LEGACY_FIXTURE['owners'].items():
+        for owner in owners:
+            got = kf.decrypt_domain(domain, LEGACY_FIXTURE[owner])
+            assert dict(got) == LEGACY_FIXTURE['secrets'][domain]
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda kf: kf.add_secret('dev', 'bridge_secret', 'v'),
+    lambda kf: kf.update_secret('dev', 'api_key', 'v'),
+    lambda kf: kf.rm_secret('dev', 'api_key'),
+    lambda kf: kf.rm_owner('dev', mh.name),
+    lambda kf: kf.add_owner('ops', mh.name, kurt),
+    lambda kf: kf.rotate_domain_key('ops', kurt),
+    lambda kf: kf.rm_domain('ops'),
+], ids=['add_secret', 'update_secret', 'rm_secret', 'rm_owner', 'add_owner',
+        'rotate_domain_key', 'rm_domain'])
+def test_staged_keys_survive_writes(tmp_path, mutate):
+    path = _copy(STAGED_PATH, tmp_path)
+    contents = mutate(file_keys.KeyFile.from_file(path)).get_contents()
+    section = _custodian_section(contents)
+    assert section == _custodian_section(_text(STAGED_PATH))
+    assert section.count('pwdkm-next:') == 3
+    assert section.count('pwdkm-next-created:') == 3
+
+
+def test_added_secret_reads_back_from_staged_file(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    kf = file_keys.KeyFile.from_file(path).add_secret('dev', 'bridge_secret', 'v')
+    reloaded = file_keys.KeyFile.from_contents_and_path(kf.get_contents(), path)
+    assert reloaded.decrypt_domain('dev', kurt)['bridge_secret'] == 'v'
+
+
+def test_passphrase_change_keeps_staged_key(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    orig = _load(_text(STAGED_PATH))['key-custodians']
+    kf = file_keys.KeyFile.from_file(path)
+    assert kf.has_staged_key(mh.name)
+
+    mh_new = file_keys.Creds(mh.name, 'mh-new')
+    kurt_new = file_keys.Creds(kurt.name, 'kurt-new')
+    kf = kf.set_key_custodian_passphrase(mh, mh_new.passphrase)
+    kf = kf.rekey_custodian(kurt, kurt_new)
+    assert kf.has_staged_key(mh.name)
+
+    custodians = _load(kf.get_contents())['key-custodians']
+    for name in (mh.name, kurt.name):
+        assert custodians[name]['pwdkm'] != orig[name]['pwdkm']
+        assert custodians[name]['pwdkm-next'] == orig[name]['pwdkm-next']
+        assert custodians[name]['pwdkm-next-created'] == orig[name]['pwdkm-next-created']
+    for creds in (mh_new, kurt_new):
+        assert dict(kf.decrypt_domain('dev', creds)) == LEGACY_FIXTURE['secrets']['dev']
+
+    kf = kf.rm_key_custodian(bot.name)
+    assert bot.name not in _load(kf.get_contents())['key-custodians']
+
+    unstaged = file_keys.KeyFile.from_file(LEGACY_FIXTURE['path'])
+    assert not unstaged.has_staged_key(kurt.name)
+
+
+def test_pwdkm_created_kept_until_key_replaced(tmp_path):
+    # 26.5 never writes pwdkm-created on a legacy key; a hand-edited file may
+    contents = _mutated_staged(
+        _set('key-custodians', kurt.name, 'pwdkm-created', '2026-01-01T00:00:00Z'))
+    kf = file_keys.KeyFile.from_contents_and_path(contents, str(tmp_path / 'protected.yaml'))
+
+    kept = _load(kf.add_secret('dev', 'bridge_secret', 'v').get_contents())
+    kept = kept['key-custodians'][kurt.name]
+    assert kept['pwdkm-created'] == '2026-01-01T00:00:00Z'
+    assert list(kept) == ['pwdkm', 'pwdkm-created', 'pwdkm-next', 'pwdkm-next-created']
+
+    # the date described the key that rekey replaces
+    rekeyed = kf.rekey_custodian(kurt, file_keys.Creds(kurt.name, 'kurt-new'))
+    rekeyed = _load(rekeyed.get_contents())['key-custodians'][kurt.name]
+    assert list(rekeyed) == ['pwdkm', 'pwdkm-next', 'pwdkm-next-created']
+
+
+def test_annotations_round_trip(tmp_path):
+    def annotate(data):
+        data['x-team'] = 'infra'
+        data['key-custodians'][bot.name]['x-note'] = 'bot'
+        data['dev']['meta']['x-policy'] = {'rotate': 'annual'}
+
+    kf = file_keys.KeyFile.from_contents_and_path(
+        _mutated_staged(annotate), str(tmp_path / 'protected.yaml'))
+    assert 'x-team' not in kf.get_domain_names()
+    kf = kf.set_secret('dev', 'new_secret', 'value')
+    kf = kf.rotate_domain_key('dev', kurt)
+
+    out = _load(kf.get_contents())
+    assert out['x-team'] == 'infra'
+    assert out['key-custodians'][bot.name]['x-note'] == 'bot'
+    assert out['dev']['meta']['x-policy'] == {'rotate': 'annual'}
+    assert list(out['key-custodians'][bot.name]) == [
+        'pwdkm', 'pwdkm-next', 'pwdkm-next-created', 'x-note']
+    assert list(out['dev']['meta']) == ['public-key', 'owners', 'x-policy']
+    assert list(out)[-2:] == ['audit-log', 'x-team']
+
+
+def _copy_ops_to_metadata(data):
+    # deepcopy: reusing the node would make ruamel emit an alias, which the
+    # loader rejects for a different reason
+    data['metadata'] = copy.deepcopy(data['ops'])
+
+
+@pytest.mark.parametrize('make_contents,named', [
+    (lambda: _mutated_staged(_set('key-custodians', kurt.name, 'pwdkm-future', 'abc')),
+     'pwdkm-future'),
+    (lambda: _mutated_staged(_set('dev', 'meta', 'foo', 'bar')), 'foo'),
+    (lambda: _mutated_staged(_set('dev', 'x-note', 'n')), 'x-note'),
+    (lambda: _mutated_staged(_set('x-\x1bq', 1)), None),
+    (lambda: _mutated_staged(_set('key-custodians', kurt.name, 'x-\x1b', 1)), None),
+    (lambda: _mutated_staged(_copy_ops_to_metadata), 'metadata'),
+    (lambda: '- just a list\n', None),
+    (lambda: '', None),
+], ids=['custodian-unknown-key', 'meta-unknown-key', 'domain-level-annotation',
+        'root-annotation-control-char', 'custodian-annotation-control-char',
+        'root-meta-prefix', 'list', 'empty'])
+def test_unknown_keys_still_rejected(tmp_path, make_contents, named):
+    path = str(tmp_path / 'protected.yaml')
+    with pytest.raises(file_keys.PPError,
+                       match='does not match the protected file format') as exc:
+        file_keys.KeyFile.from_contents_and_path(make_contents(), path)
+    if named:
+        assert named in str(exc.value)
+
+
+@pytest.mark.parametrize('name,fragment', [
+    ('x-ray', 'reserved for annotations'),
+    ('metabase', 'cannot be read back'),
+    ('meta', 'cannot be read back'),
+    ('audit-log', 'reserved key'),
+    ('key-custodians', 'reserved key'),
+    ('', 'non-empty'),
+    ('a\x1bb', 'control characters'),
+])
+def test_add_domain_reserved_names(tmp_path, name, fragment):
+    kf = file_keys.KeyFile.from_file(_copy(STAGED_PATH, tmp_path))
+    with pytest.raises(file_keys.PPError, match='invalid domain name') as exc:
+        kf.add_domain(name, kurt.name)
+    assert fragment in str(exc.value)
+
+
+def test_add_domain_near_reserved_names_read_back(tmp_path):
+    path = _copy(STAGED_PATH, tmp_path)
+    kf = file_keys.KeyFile.from_file(path)
+    names = ['prod-meta', 'Meta', 'my-x-ray']
+    for name in names:
+        kf = kf.add_domain(name, kurt.name)
+    reloaded = file_keys.KeyFile.from_contents_and_path(kf.get_contents(), path)
+    assert set(names) <= set(reloaded.get_domain_names())

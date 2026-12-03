@@ -46,24 +46,54 @@ def _as_l(sub_schema): return _coerce(list, sub_schema)
 
 _PRINTABLE_NAME_RE = r"^[^\x00-\x1f\x7f-\x9f]+\Z"
 
+# x-* keys are annotations: preserved verbatim, never interpreted. They
+# are the only extension point (root, custodian, and domain meta levels).
+_ANNOTATION_KEY = schema.Regex(r'^x-[^\x00-\x1f\x7f-\x9f]*\Z')
+
+# the schema library stops at the first key schema a key matches, so
+# domain names exclude the reserved meta and x- prefixes
+_DOMAIN_NAME_RE = r"^(?!meta)(?!x-)[^\x00-\x1f\x7f-\x9f]+\Z"
+
 _FILE_SCHEMA = schema.Schema(_as_d(
 {
     "audit-log": _as_l([str]),
     "key-custodians": _as_d({
         schema.Optional(schema.Regex(_PRINTABLE_NAME_RE)): _as_d({
             "pwdkm": str,
+            # written by pocket_protector 26.5's staged key rotation;
+            # carried verbatim, never interpreted by this release
+            schema.Optional("pwdkm-created"): str,
+            schema.Optional("pwdkm-next"): str,
+            schema.Optional("pwdkm-next-created"): str,
+            schema.Optional(_ANNOTATION_KEY): object,
         }),
     }),
-    schema.Optional(schema.Regex(r"^(?!meta)[^\x00-\x1f\x7f-\x9f]+\Z")): _as_d({
-        # allow string names for security domains,
-        # but meta is reserved
+    schema.Optional(_ANNOTATION_KEY): object,
+    schema.Optional(schema.Regex(_DOMAIN_NAME_RE)): _as_d({
         "meta": _as_d({
             "owners": _as_d({schema.Optional(schema.Regex(_PRINTABLE_NAME_RE)): str}),
             "public-key": str,
+            schema.Optional(_ANNOTATION_KEY): object,
         }),
         schema.Optional(schema.Regex("^secret-[A-Za-z][-_A-Za-z0-9]*$")): str,
     }),
 }))
+
+
+def _check_domain_name(name):
+    'refuse domain names that would not read back from the file as a domain'
+    if name.startswith('x-'):
+        reason = 'names starting with "x-" are reserved for annotations'
+    elif name.startswith('meta'):
+        reason = ('names starting with "meta" cannot be read back by any'
+                  ' pocket_protector release')
+    elif name in ('key-custodians', 'audit-log'):
+        reason = 'that name is a reserved key of the protected file'
+    elif not re.match(_DOMAIN_NAME_RE, name):
+        reason = 'names must be non-empty and free of control characters'
+    else:
+        return
+    raise PPError('invalid domain name %r: %s' % (name, reason))
 
 
 # KDF difficulty levels (opslimit, memlimit)
@@ -196,6 +226,12 @@ class _KeyCustodian(object):
     _opslimit = attr.ib(default=None)
     _memlimit = attr.ib(default=None)
     _raw_key = attr.ib(default=False)
+    # written by pocket_protector 26.5's staged rotation (and x-* annotations):
+    # carried verbatim, never parsed or used by this release
+    created = attr.ib(default=None)        # pwdkm-created
+    next_pwdkm = attr.ib(default=None)     # pwdkm-next, opaque text
+    next_created = attr.ib(default=None)   # pwdkm-next-created
+    annotations = attr.ib(default=attr.Factory(dict))
 
     def encrypt_for(self, bytes):
         'encrypt the passed bytes so that this key-custodian can decrypt'
@@ -238,6 +274,10 @@ class _KeyCustodian(object):
 
     @classmethod
     def from_data(cls, name, data):
+        carried = dict(
+            created=data.get('pwdkm-created'), next_pwdkm=data.get('pwdkm-next'),
+            next_created=data.get('pwdkm-next-created'),
+            annotations={k: v for k, v in data.items() if k.startswith('x-')})
         # password derived key material
         raw = base64.b64decode(data['pwdkm'])
         version = raw[0]
@@ -250,7 +290,7 @@ class _KeyCustodian(object):
             salt, public_key = payload[:8], payload[8:8 + nacl.public.PublicKey.SIZE]
             return cls(
                 name=name, public_key=nacl.public.PublicKey(public_key),
-                salt=salt, opslimit=None, memlimit=None)
+                salt=salt, opslimit=None, memlimit=None, **carried)
         elif version == 1:
             # v1: version(1) + opslimit(4 LE) + memlimit(4 LE) + salt(8) + pubkey(32)
             if len(raw) != 49:
@@ -267,7 +307,8 @@ class _KeyCustodian(object):
             salt, public_key = payload[:8], payload[8:8 + nacl.public.PublicKey.SIZE]
             return cls(
                 name=name, public_key=nacl.public.PublicKey(public_key),
-                salt=salt, opslimit=opslimit, memlimit=memlimit, raw_key=False)
+                salt=salt, opslimit=opslimit, memlimit=memlimit, raw_key=False,
+                **carried)
         elif version == 2:
             # v2: version(1) + salt(8) + pubkey(32) - raw key, no argon2
             if len(raw) != 41:
@@ -277,7 +318,7 @@ class _KeyCustodian(object):
             salt, public_key = payload[:8], payload[8:8 + nacl.public.PublicKey.SIZE]
             return cls(
                 name=name, public_key=nacl.public.PublicKey(public_key),
-                salt=salt, opslimit=None, memlimit=None, raw_key=True)
+                salt=salt, opslimit=None, memlimit=None, raw_key=True, **carried)
         else:
             raise PPError('unsupported pwdkm version %s' % version)
 
@@ -293,9 +334,13 @@ class _KeyCustodian(object):
         else:
             # v0 format (backward compat)
             raw = b'\x00' + self._salt + self._public_key.encode()
-        return {
-            'pwdkm': base64.b64encode(raw).decode('utf8'),
-        }
+        data = collections.OrderedDict([('pwdkm', base64.b64encode(raw).decode('utf8'))])
+        for field, val in (('pwdkm-created', self.created), ('pwdkm-next', self.next_pwdkm),
+                           ('pwdkm-next-created', self.next_created)):
+            if val is not None:
+                data[field] = val
+        data.update(sorted(self.annotations.items()))
+        return data
 
 
 @attr.s(frozen=True)
@@ -359,6 +404,7 @@ class _EncryptedKeyDomain(object):
     _pub_key = attr.ib()
     _secrets = _err_map_attrib('secret')
     _owners = _err_map_attrib('owner')
+    annotations = attr.ib(default=attr.Factory(dict))
 
     def _decrypt_private_key(self, key_custodian, creds):
         return nacl.public.PrivateKey(
@@ -453,7 +499,8 @@ class _EncryptedKeyDomain(object):
             secrets={
                 name.split('secret-', 1)[1]: _decode(val)
                 for name, val in data.items()
-                if name.startswith('secret-')})
+                if name.startswith('secret-')},
+            annotations={k: v for k, v in data['meta'].items() if k.startswith('x-')})
 
     def as_data(self):
         'convert instance to nested dict/list/str'
@@ -466,6 +513,7 @@ class _EncryptedKeyDomain(object):
             ("owners", collections.OrderedDict(
                 sorted([(name, owner.as_data()) for name, owner in self._owners.items()]))),
         ])
+        data['meta'].update(sorted(self.annotations.items()))
         return data
 
 
@@ -499,6 +547,7 @@ class KeyFile(object):
     _domains = _err_map_attrib('domain')
     _key_custodians = _err_map_attrib('key custodian')
     _log = attr.ib(default=attr.Factory(list))
+    annotations = attr.ib(default=attr.Factory(dict))
     _yaml = ruamel.yaml.YAML()  # class var
     _yaml.width = 100
 
@@ -543,8 +592,14 @@ class KeyFile(object):
                           % MAX_FILE_BYTES)
         cls._check_yaml_safety(bytes)
         contents = cls._yaml.load(bytes)
-        _FILE_SCHEMA.validate(contents)
+        try:
+            _FILE_SCHEMA.validate(contents)
+        except schema.SchemaError as se:
+            raise PPError('%s does not match the protected file format: %s'
+                          % (path, ' '.join(str(se).split())))
         log = contents.pop('audit-log')
+        annotations = {key: contents.pop(key) for key in list(contents)
+                       if key.startswith('x-')}
         key_custodians = {
             name: _KeyCustodian.from_data(name, val)
             for name, val in contents.pop('key-custodians').items()}
@@ -553,7 +608,7 @@ class KeyFile(object):
             for name, data in contents.items() }
         return cls(
             path=path, domains=encrypted_domains,
-            key_custodians=key_custodians, log=log)
+            key_custodians=key_custodians, log=log, annotations=annotations)
 
     def get_domain_names(self):
         return sorted(self._domains.keys())
@@ -579,6 +634,7 @@ class KeyFile(object):
             (name, kc.as_data())
             for name, kc in self._key_custodians.items()]))
         data['audit-log'] = self._log
+        data.update(sorted(self.annotations.items()))
         stream = StringIO()
         self._yaml.dump(data, stream)
         text = stream.getvalue()
@@ -604,6 +660,7 @@ class KeyFile(object):
         return a copy with a new domain, empty but with one initial key custodian
         owner who can add other owners
         '''
+        _check_domain_name(domain_name)
         if domain_name in self._domains:
             raise PPError('tried to add domain that already exists: {}'.format(domain_name))
         key_custodian = self._key_custodians[key_custodian_name]
@@ -741,6 +798,11 @@ class KeyFile(object):
     def _replace_key_custodian(self, creds, new_kc, log_action):
         '''Internal: replace a custodian's key material and re-encrypt domain ownership.'''
         cur_kc = self._key_custodians[creds.name]
+        # a staged key is independent of the current one and survives;
+        # pwdkm-created described the key being replaced, so it is dropped
+        new_kc = attr.evolve(new_kc, next_pwdkm=cur_kc.next_pwdkm,
+                             next_created=cur_kc.next_created,
+                             annotations=cur_kc.annotations)
         key_custodians = dict(self._key_custodians)
         key_custodians[creds.name] = new_kc
         domains = dict(self._domains)
@@ -773,6 +835,11 @@ class KeyFile(object):
         return [name for name, domain in self._domains.items()
                 if key_custodian_name in domain.get_owner_names()]
 
+    def has_staged_key(self, key_custodian_name):
+        '''Whether the custodian carries a key staged by pocket_protector
+        26.5's `pprotect rotate stage` (preserved, never used, by this release).'''
+        return self._key_custodians[key_custodian_name].next_pwdkm is not None
+
     def migrate_owner(self, new_custodian_name, creds, domain_names=None):
         '''Add new_custodian_name as owner to all (or specified) domains owned by creds user.'''
         if new_custodian_name not in self._key_custodians:
@@ -797,7 +864,9 @@ class KeyFile(object):
         cur_domain = self._domains[domain_name]
         key_custodian = self._key_custodians[creds.name]
         cur_secrets = cur_domain.get_decrypted(key_custodian, creds)
-        new_domain = _EncryptedKeyDomain.from_owner(domain_name, key_custodian)
+        new_domain = attr.evolve(
+            _EncryptedKeyDomain.from_owner(domain_name, key_custodian),
+            annotations=cur_domain.annotations)
         for name, val in cur_secrets.items():
             new_domain = new_domain.set_secret(name, val)
         for owner_name in cur_domain.get_owner_names():
