@@ -14,10 +14,8 @@ import struct
 from io import StringIO
 
 import attr
-import nacl.utils
-import nacl.public
-import nacl.secret
-import nacl.pwhash
+import nacl.public  # legacy (X25519) reads only
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 import schema
 import ruamel.yaml
 from ._vendor.dictutils import OMD
@@ -111,14 +109,16 @@ def _check_domain_name(name):
     raise PPError('invalid domain name %r: %s' % (name, reason))
 
 
-# KDF difficulty levels (opslimit, memlimit)
-KDF_SENSITIVE = (nacl.pwhash.argon2id.OPSLIMIT_SENSITIVE, nacl.pwhash.argon2id.MEMLIMIT_MODERATE)  # ~0.8s, 256MB - production default
-KDF_INTERACTIVE = (nacl.pwhash.argon2id.OPSLIMIT_INTERACTIVE, nacl.pwhash.argon2id.MEMLIMIT_INTERACTIVE)  # ~0.1s, 64MB - dev/testing
+# KDF difficulty levels (opslimit, memlimit in bytes)
+KDF_SENSITIVE = (4, 268435456)  # ~0.8s, 256 MiB - production default
+KDF_INTERACTIVE = (2, 67108864)  # ~0.1s, 64 MiB - dev/testing
 
-# Load-time ceiling for stored v1 KDF cost parameters. A hostile edit to
+# Load-time bounds for stored KDF cost parameters. A hostile edit to
 # protected.yaml must not be able to OOM/stall a loader (PP-003).
-KDF_OPSLIMIT_MAX = nacl.pwhash.argon2id.OPSLIMIT_SENSITIVE  # 4
-KDF_MEMLIMIT_MAX = nacl.pwhash.argon2id.MEMLIMIT_SENSITIVE  # 1 GiB
+KDF_OPSLIMIT_MAX = 4
+KDF_MEMLIMIT_MAX = 1073741824  # 1 GiB
+KDF_OPSLIMIT_MIN = 1
+KDF_MEMLIMIT_MIN = 8192
 
 # Load-time ceilings for hostile protected.yaml (audit YAML-DOS-001): the
 # format never uses anchors/aliases and nests at most ~4 levels.
@@ -183,11 +183,11 @@ def _kdf(creds, salt, opslimit=None, memlimit=None):
     valet_key = hashlib.sha512(passphrase + salt + name).digest()
     # valet key can be used to share credentials
     # without exposing password
-    return nacl.pwhash.argon2id.kdf(
-        nacl.public.PrivateKey.SIZE,
-        valet_key, hashlib.sha512(salt + name).digest()[:16],
-        opslimit=opslimit if opslimit is not None else OPSLIMIT,
-        memlimit=memlimit if memlimit is not None else MEMLIMIT)
+    ops = opslimit if opslimit is not None else OPSLIMIT
+    mem = memlimit if memlimit is not None else MEMLIMIT
+    # byte-identical to libsodium's crypto_pwhash_argon2id (lanes=1, KiB)
+    return Argon2id(salt=hashlib.sha512(salt + name).digest()[:16], length=32,
+                    iterations=ops, lanes=1, memory_cost=mem // 1024).derive(valet_key)
 
 
 def _kdf_raw(creds, salt):
@@ -195,7 +195,7 @@ def _kdf_raw(creds, salt):
     No argon2 — the passphrase IS the entropy.'''
     name = creds.name.encode('utf8')
     passphrase = creds.passphrase.encode('utf8')
-    return hashlib.sha512(passphrase + salt + name).digest()[:nacl.public.PrivateKey.SIZE]
+    return hashlib.sha512(passphrase + salt + name).digest()[:32]
 
 
 def generate_raw_passphrase():
