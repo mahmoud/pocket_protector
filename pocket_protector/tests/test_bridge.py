@@ -343,3 +343,22 @@ def test_cli_add_domain_reserved_name(tmp_path):
     res = _cc(tmp_path, kurt).fail_1(['pprotect', 'add-domain'], input=['x-ray'])
     assert 'reserved for annotations' in res.stderr
     assert _text(path) == _text(PQ_PATH)
+
+
+def test_cli_passphrase_change_notes_staged_key(tmp_path):
+    path = _copy(PQ_PATH, tmp_path)
+    cc = _cc(tmp_path)
+    res = cc.run('pprotect set-key-custodian-passphrase',
+                 input=[mh.name, mh_pq.passphrase, 'mh-new', 'mh-new'])
+    assert 'staged key' not in res.stderr
+
+    cc.run(['pprotect', 'rotate', 'stage'], input=[mh.name, 'mh-new', 'mh-staged', 'mh-staged'])
+    staged = _load(_text(path))['key-custodians'][mh.name]['pwdkm-next']
+    res = cc.run('pprotect set-key-custodian-passphrase',
+                 input=[mh.name, 'mh-new', 'mh-newer', 'mh-newer'])
+    assert 'mh@example.com has a staged key' in res.stderr
+    assert 'Run pprotect rotate stage again' in res.stderr
+    assert _load(_text(path))['key-custodians'][mh.name]['pwdkm-next'] == staged
+
+    res = cc.run('pprotect rekey-custodian', input=[mh.name, 'mh-newer', 'mh-last', 'mh-last'])
+    assert 'mh@example.com has a staged key' in res.stderr
