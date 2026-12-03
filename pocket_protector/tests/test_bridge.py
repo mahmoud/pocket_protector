@@ -187,26 +187,45 @@ def _copy_ops_to_metadata(data):
     data['metadata'] = copy.deepcopy(data['ops'])
 
 
-@pytest.mark.parametrize('make_contents,named', [
+@pytest.mark.parametrize('make_contents,reason', [
     (lambda: _mutated_staged(_set('key-custodians', kurt.name, 'pwdkm-future', 'abc')),
-     'pwdkm-future'),
-    (lambda: _mutated_staged(_set('dev', 'meta', 'foo', 'bar')), 'foo'),
-    (lambda: _mutated_staged(_set('dev', 'x-note', 'n')), 'x-note'),
-    (lambda: _mutated_staged(_set('x-\x1bq', 1)), None),
-    (lambda: _mutated_staged(_set('key-custodians', kurt.name, 'x-\x1b', 1)), None),
-    (lambda: _mutated_staged(_copy_ops_to_metadata), 'metadata'),
+     "Key 'key-custodians' error: Key 'kurt@example.com' error: Wrong key 'pwdkm-future'"),
+    (lambda: _mutated_staged(_set('dev', 'meta', 'foo', 'bar')),
+     "Key 'dev' error: Key 'meta' error: Wrong key 'foo'"),
+    (lambda: _mutated_staged(_set('dev', 'x-note', 'n')),
+     "Key 'dev' error: Wrong key 'x-note'"),
+    (lambda: _mutated_staged(_set('x-\x1bq', 1)), r"Wrong key 'x-\x1bq'"),
+    (lambda: _mutated_staged(_set('key-custodians', kurt.name, 'x-\x1b', 1)),
+     r"Key 'key-custodians' error: Key 'kurt@example.com' error: Wrong key 'x-\x1b'"),
+    (lambda: _mutated_staged(_copy_ops_to_metadata), "Wrong key 'metadata'"),
     (lambda: '- just a list\n', None),
     (lambda: '', None),
 ], ids=['custodian-unknown-key', 'meta-unknown-key', 'domain-level-annotation',
         'root-annotation-control-char', 'custodian-annotation-control-char',
         'root-meta-prefix', 'list', 'empty'])
-def test_unknown_keys_still_rejected(tmp_path, make_contents, named):
+def test_unknown_keys_still_rejected(tmp_path, make_contents, reason):
     path = str(tmp_path / 'protected.yaml')
     with pytest.raises(file_keys.PPError,
                        match='does not match the protected file format') as exc:
         file_keys.KeyFile.from_contents_and_path(make_contents(), path)
-    if named:
-        assert named in str(exc.value)
+    if reason:
+        # the whole message: the schema library's dump of the offending
+        # mapping (up to the entire file) is not part of it
+        assert str(exc.value) == (
+            '%s does not match the protected file format: %s' % (path, reason))
+
+
+def test_format_error_is_capped(tmp_path):
+    # a value of the wrong type is quoted by the schema library; a hostile
+    # or mangled file must not turn that into an error of arbitrary size
+    path = str(tmp_path / 'protected.yaml')
+    contents = _mutated_staged(_set('dev', 'secret-api_key', ['x' * 50] * 1000))
+    with pytest.raises(file_keys.PPError,
+                       match='does not match the protected file format') as exc:
+        file_keys.KeyFile.from_contents_and_path(contents, path)
+    reason = str(exc.value).split('format: ', 1)[1]
+    assert reason.startswith("Key 'dev' error: Key 'secret-api_key' error: ")
+    assert len(reason) == file_keys._SCHEMA_ERROR_MAX + len('...')
 
 
 @pytest.mark.parametrize('name,fragment', [

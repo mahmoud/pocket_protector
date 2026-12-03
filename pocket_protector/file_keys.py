@@ -79,6 +79,21 @@ _FILE_SCHEMA = schema.Schema(_as_d(
     }),
 }))
 
+_SCHEMA_ERROR_MAX = 300
+
+
+def _summarize_schema_error(se):
+    '''
+    One short line from a SchemaError. The schema library appends the repr
+    of the offending data ("Wrong key 'k' in {...}", up to the whole file),
+    which is dropped; whatever else it quotes is capped.
+    '''
+    msg = ' '.join(str(se).split())
+    msg = re.sub(r"(Wrong keys? .+?) in \{.*", r'\1', msg)
+    if len(msg) > _SCHEMA_ERROR_MAX:
+        msg = msg[:_SCHEMA_ERROR_MAX] + '...'
+    return msg
+
 
 def _check_domain_name(name):
     'refuse domain names that would not read back from the file as a domain'
@@ -643,7 +658,7 @@ class KeyFile(object):
             _FILE_SCHEMA.validate(contents)
         except schema.SchemaError as se:
             raise PPError('%s does not match the protected file format: %s'
-                          % (path, ' '.join(str(se).split())))
+                          % (path, _summarize_schema_error(se)))
         log = contents.pop('audit-log')
         annotations = {key: contents.pop(key) for key in list(contents)
                        if key.startswith('x-')}
