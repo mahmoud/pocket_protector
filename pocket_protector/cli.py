@@ -62,9 +62,13 @@ def _env_var_names(prefix):
 # added/set by others, then produced reports on which secrets have been
 # updated/changed but not signed yet. enables a review/audit mechanism.
 def _create_protected(path):
-    # 'x' (O_CREAT|O_EXCL) also refuses any symlink, dangling or not, and
-    # closes the exists()/open() race (audit INIT-SYMLINK-001).
+    # 'x' (O_CREAT|O_EXCL) refuses an existing path and closes the
+    # exists()/open() race; on POSIX that covers any symlink, dangling or
+    # not. Windows follows a dangling symlink even on an exclusive create,
+    # hence the islink check first (audit INIT-SYMLINK-001).
     try:
+        if os.path.islink(path):
+            raise FileExistsError(path)
         open(path, 'xb').close()
     except FileExistsError:
         raise UsageError('Protected file already exists: %s' % path, 2)
