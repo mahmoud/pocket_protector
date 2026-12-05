@@ -111,7 +111,9 @@ list-audit-log
    pprotect list-audit-log
 
 Display the audit log, one entry per line. Each entry includes a
-timestamp and a description of the operation performed.
+timestamp and a description of the operation performed. The log is read
+without validating the rest of the file, so it works on files this
+release cannot otherwise load.
 
 Access Management
 ~~~~~~~~~~~~~~~~~
@@ -253,6 +255,55 @@ rm-domain
 
 Remove a domain and all of its secrets from the protected. Prompts for
 the domain name. This operation is irreversible (use VCS to undo).
+
+Key Rotation
+~~~~~~~~~~~~
+
+See :doc:`rotation` for the full workflow, including the upgrade of
+legacy-format files to the post-quantum (PQ) format.
+
+rotate stage
+""""""""""""
+
+.. code-block:: bash
+
+   pprotect rotate stage [--key-type TYPE]
+
+Stage a new key for yourself; it takes effect at the next
+``rotate apply``. Prompts for your email, current passphrase, and a new
+passphrase (blank keeps the current one). Works on legacy-format files.
+
+rotate status
+"""""""""""""
+
+.. code-block:: bash
+
+   pprotect rotate status
+
+Show the file's format, each custodian's key format and dates, and
+whether ``rotate apply`` can run (and if not, what blocks it).
+
+rotate apply
+""""""""""""
+
+.. code-block:: bash
+
+   pprotect rotate apply [-u EMAIL] [--non-interactive]
+
+Rotate every domain key, re-encrypt every secret, and promote staged
+keys. Prompts for another owner's credentials for each domain the
+authenticated user does not own. The first apply on a legacy-format
+file converts it to the PQ format.
+
+rotate retire
+"""""""""""""
+
+.. code-block:: bash
+
+   pprotect rotate retire [--all]
+
+Delete previous custodian keys kept after ``rotate apply``. Prompts for
+one custodian's email, or retires every previous key with ``--all``.
 
 Secret Management
 ~~~~~~~~~~~~~~~~~

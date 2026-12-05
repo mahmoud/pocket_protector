@@ -1,5 +1,8 @@
 import os
+import base64
+import hashlib
 import shutil
+import struct
 import tempfile
 
 import pytest
@@ -38,6 +41,214 @@ def test_legacy_fixture_decrypts(tmp_path, _fast_crypto):
         for owner in owners:
             got = kf.decrypt_domain(domain, LEGACY_FIXTURE[owner])
             assert dict(got) == LEGACY_FIXTURE['secrets'][domain]
+
+
+def _pq_fixture_kf(path):
+    "a PQ-format KeyFile with the legacy fixture's custodians, domains and secrets"
+    fx = LEGACY_FIXTURE
+    kf = file_keys.KeyFile.create(path=path)
+    kf = kf.add_key_custodian(fx['kurt'])
+    kf = kf.add_key_custodian(fx['mh'], opslimit=1, memlimit=8192)
+    kf = kf.add_raw_key_custodian(fx['bot'])
+    for domain, owners in fx['owners'].items():
+        first = fx[owners[0]]
+        kf = kf.add_domain(domain, first.name)
+        for owner in owners[1:]:
+            kf = kf.add_owner(domain, fx[owner].name, first)
+        for name, value in fx['secrets'][domain].items():
+            kf = kf.add_secret(domain, name, value)
+    return kf
+
+
+def _yaml_load(text):
+    return file_keys.KeyFile._yaml.load(text)
+
+
+def _yaml_dump(data):
+    from io import StringIO
+    stream = StringIO()
+    file_keys.KeyFile._yaml.dump(data, stream)
+    return stream.getvalue()
+
+
+def _legacy_data():
+    with open(LEGACY_FIXTURE['path']) as f:
+        return _yaml_load(f.read())
+
+
+def test_xwing_keygen_matches_draft_vector():
+    # draft-connolly-cfrg-xwing-kem-11, Appendix C, vector 1
+    seed = bytes.fromhex('7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26')
+    pk = file_keys._xwing_public_bytes(seed)
+    assert len(pk) == 1216
+    assert hashlib.sha256(pk).hexdigest() == (
+        '2e816deebcd76c5c80d0cd2d174478871658e8e2ff42bc9d4a6e486372e856bb')
+
+
+def test_legacy_file_is_read_only(tmp_path, _fast_crypto):
+    kurt = LEGACY_FIXTURE['kurt']
+    kf = file_keys.KeyFile.from_file(_legacy_copy(tmp_path))
+    assert kf.is_legacy
+    with pytest.raises(file_keys.PPError, match=r'legacy \(X25519\) format') as exc_info:
+        kf.add_secret('dev', 'x', 'y')
+    msg = str(exc_info.value)
+    assert 'cannot add secret x in dev' in msg
+    assert 'rotate stage' in msg and '26.4.4 or a later 26.4.x' in msg
+
+    writers = [
+        lambda: kf.set_secret('dev', 'db_password', 'new'),
+        lambda: kf.add_domain('new', kurt.name),
+        lambda: kf.add_owner('ops', LEGACY_FIXTURE['mh'].name, kurt),
+        lambda: kf.add_key_custodian(file_keys.Creds('new@example.com', 'pw')),
+        lambda: kf.set_key_custodian_passphrase(kurt, 'new-pass'),
+        lambda: kf.rotate_domain_key('ops', kurt),
+    ]
+    for writer in writers:
+        with pytest.raises(file_keys.PPError, match=r'legacy \(X25519\) format'):
+            writer()
+
+    trimmed = kf.rm_secret('dev', 'api_key')
+    assert dict(trimmed.decrypt_domain('dev', kurt)) == {'db_password': 'dev-db'}
+
+
+def test_mixed_format_rejected(tmp_path, _fast_crypto):
+    path = str(tmp_path / 'protected.yaml')
+    pq_text = _pq_fixture_kf(path).get_contents()
+    assert not file_keys.KeyFile.from_contents_and_path(pq_text, path).is_legacy
+    legacy = _legacy_data()
+
+    data = _yaml_load(pq_text)
+    data['prod']['secret-token'] = legacy['prod']['secret-token']
+    with pytest.raises(file_keys.PPError,
+                       match=r'mixes legacy \(X25519\) and post-quantum \(PQ\) format'
+                             r' objects \(domain prod\)'):
+        file_keys.KeyFile.from_contents_and_path(_yaml_dump(data), path)
+
+    data = _yaml_load(pq_text)
+    data['ops2'] = legacy['ops']
+    with pytest.raises(file_keys.PPError,
+                       match=r'mixes .* \(legacy: ops2; PQ: bot@example.com, dev, kurt@example.com, \.\.\.\)'):
+        file_keys.KeyFile.from_contents_and_path(_yaml_dump(data), path)
+
+
+def test_pq_secret_ciphertext_bound_to_name(tmp_path, _fast_crypto):
+    path = str(tmp_path / 'protected.yaml')
+    data = _yaml_load(_pq_fixture_kf(path).get_contents())
+    dev = data['dev']
+    dev['secret-db_password'], dev['secret-api_key'] = dev['secret-api_key'], dev['secret-db_password']
+    kf = file_keys.KeyFile.from_contents_and_path(_yaml_dump(data), path)
+    with pytest.raises(file_keys.PPError, match='decryption failed'):
+        kf.decrypt_domain('dev', LEGACY_FIXTURE['kurt'])
+
+
+MH_PQ = file_keys.Creds('mh@example.com', 'mh-pq-pass')
+
+
+def _reload(kf):
+    return file_keys.KeyFile.from_contents_and_path(kf.get_contents(), kf.path)
+
+
+def _staged_legacy(tmp_path):
+    'the legacy fixture with everyone staged: kurt same passphrase, mh new, bot raw kept'
+    fx = LEGACY_FIXTURE
+    kf = file_keys.KeyFile.from_file(_legacy_copy(tmp_path))
+    kf = kf.stage_key(fx['kurt'])
+    kf = kf.stage_key(fx['mh'], new_passphrase=MH_PQ.passphrase)
+    kf = kf.stage_key(fx['bot'])
+    return _reload(kf)
+
+
+def test_legacy_to_pq_migration(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    staged = _staged_legacy(tmp_path)
+    assert staged.is_legacy
+    assert staged.get_rotation_status()['blockers'] == []
+    applied = staged.apply_rotation([fx['kurt'], fx['mh']])
+
+    reloaded = _reload(applied)
+    assert not reloaded.is_legacy
+    data = _yaml_load(applied.get_contents())
+    for custodian in data['key-custodians'].values():
+        assert base64.b64decode(custodian['pwdkm'])[0] == 3
+        assert custodian['pwdkm-created']
+        assert 'pwdkm-next' not in custodian and 'pwdkm-prev' not in custodian
+    for domain in fx['owners']:
+        meta = data[domain]['meta']
+        blobs = ([meta['public-key']] + list(meta['owners'].values())
+                 + [v for k, v in data[domain].items() if k.startswith('secret-')])
+        assert all(base64.b64decode(blob)[0] == 3 for blob in blobs)
+        assert 'owners-prev' not in meta
+
+    post_apply = {'kurt': fx['kurt'], 'mh': MH_PQ, 'bot': fx['bot']}
+    for domain, owners in fx['owners'].items():
+        for owner in owners:
+            got = reloaded.decrypt_domain(domain, post_apply[owner])
+            assert dict(got) == fx['secrets'][domain]
+    assert not reloaded.check_creds(fx['mh'])
+    assert reloaded.get_audit_log()[-1].endswith('converted to post-quantum (PQ) format')
+
+
+def test_apply_blocked_until_everyone_staged(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    kf = file_keys.KeyFile.from_file(_legacy_copy(tmp_path))
+    kf = kf.stage_key(fx['kurt']).stage_key(fx['mh'], new_passphrase=MH_PQ.passphrase)
+    blockers = kf.get_rotation_status()['blockers']
+    assert len(blockers) == 1
+    assert blockers[0].startswith('bot@example.com has not staged a key and owns prod')
+    with pytest.raises(file_keys.PPError, match='bot@example.com'):
+        kf.apply_rotation([fx['kurt'], fx['mh']])
+
+    kf = kf.rm_owner('prod', fx['bot'].name)
+    status = kf.get_rotation_status()
+    assert status['blockers'] == []
+    assert status['dropped_at_apply'] == ['bot@example.com']
+    applied = _reload(kf.apply_rotation([fx['kurt'], fx['mh']]))
+    names = [c['name'] for c in applied.get_rotation_status()['custodians']]
+    assert names == ['kurt@example.com', 'mh@example.com']
+    assert dict(applied.decrypt_domain('prod', MH_PQ)) == fx['secrets']['prod']
+
+
+def test_apply_requires_owner_coverage(tmp_path, _fast_crypto):
+    kf = _staged_legacy(tmp_path)
+    with pytest.raises(file_keys.PPError,
+                       match='rotation needs credentials from an owner of: prod$'):
+        kf.apply_rotation([LEGACY_FIXTURE['kurt']])
+
+
+def test_pq_rotation_overlap_and_retire(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    migrated = _staged_legacy(tmp_path).apply_rotation([fx['kurt'], fx['mh']])
+    mh_2 = file_keys.Creds(MH_PQ.name, 'mh-pq-2')
+    kf = migrated.stage_key(MH_PQ, new_passphrase=mh_2.passphrase)
+    kf = _reload(kf.apply_rotation([fx['kurt'], MH_PQ]))
+
+    for creds in (MH_PQ, mh_2):
+        for domain in ('dev', 'prod'):
+            assert dict(kf.decrypt_domain(domain, creds)) == fx['secrets'][domain]
+    # a grant made during the overlap also opens with the previous passphrase
+    granted = _reload(kf.add_owner('ops', MH_PQ.name, fx['kurt']))
+    for creds in (MH_PQ, mh_2):
+        assert dict(granted.decrypt_domain('ops', creds)) == fx['secrets']['ops']
+    assert 'owners-prev' not in granted.retire_previous_keys().get_contents()
+    with pytest.raises(file_keys.PPError, match='current passphrase, not the previous'):
+        kf.stage_key(MH_PQ)
+
+    status = kf.get_rotation_status()
+    assert status['blockers'] == [
+        'mh@example.com still has a previous key: run `pprotect rotate retire` first']
+    with pytest.raises(file_keys.PPError, match='cannot apply rotation'):
+        kf.apply_rotation([fx['kurt'], mh_2])
+
+    with pytest.raises(file_keys.PPError, match='kurt@example.com has no previous key'):
+        kf.retire_previous_keys([fx['kurt'].name])
+    retired = _reload(kf.retire_previous_keys([MH_PQ.name]))
+    assert not retired.check_creds(MH_PQ)
+    assert retired.check_creds(mh_2)
+    assert dict(retired.decrypt_domain('prod', mh_2)) == fx['secrets']['prod']
+    contents = retired.get_contents()
+    assert 'owners-prev' not in contents and 'pwdkm-prev' not in contents
+    with pytest.raises(file_keys.PPError, match='no previous keys to retire'):
+        retired.retire_previous_keys()
 
 
 def test_file_keys(_fast_crypto):
@@ -99,30 +310,31 @@ def test_file_keys(_fast_crypto):
     print("...")
 
 
-def test_v1_custodian_round_trip(_fast_crypto):
-    """Test that v1 custodians (with stored KDF params) round-trip correctly."""
+def test_custodian_kdf_params_round_trip(_fast_crypto):
+    """Custodians with explicit KDF params round-trip correctly."""
     from pocket_protector.file_keys import KDF_INTERACTIVE, _KeyCustodian
-    creds = file_keys.Creds('v1user@example.com', 'test-passphrase')
+    creds = file_keys.Creds('kdfuser@example.com', 'test-passphrase')
     # Create with explicit KDF params
     kc = _KeyCustodian.from_creds(creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
     # Round-trip through data
     data = kc.as_data()
     kc2 = _KeyCustodian.from_data(creds.name, data)
+    assert (kc2.key.opslimit, kc2.key.memlimit) == KDF_INTERACTIVE
     # Verify decrypt works
     enc = kc.encrypt_for(b'hello')
     dec = kc2.decrypt_as(creds, enc)
     assert dec == b'hello'
 
 
-def test_v0_v1_coexistence(_fast_crypto):
-    """Test v0 and v1 custodians can coexist in the same KeyFile."""
+def test_default_and_explicit_kdf_custodians(_fast_crypto):
+    """Default-KDF and explicit-KDF custodians coexist in the same KeyFile."""
     from pocket_protector.file_keys import KDF_INTERACTIVE
-    # Create a keyfile with a v0 custodian (uses module globals)
+    # bob gets the module-default KDF params
     bob = file_keys.Creds('bob@example.com', 'secret1')
     tmp = tempfile.NamedTemporaryFile()
     kf = file_keys.KeyFile.create(path=tmp.name)
-    kf = kf.add_key_custodian(bob)  # v0 (no explicit params)
-    # Add a v1 custodian
+    kf = kf.add_key_custodian(bob)
+    # alice gets explicit params
     alice = file_keys.Creds('alice@example.com', 'secret2')
     kf = kf.add_key_custodian(alice, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
     # Add domain, add secret
@@ -153,14 +365,14 @@ def test_kdf_params_in_keyfile(_fast_crypto):
 
 
 def test_check_creds(_fast_crypto):
-    """Test check_creds works for both v0 and v1 custodians."""
+    """check_creds works for default and explicit KDF custodians."""
     from pocket_protector.file_keys import KDF_INTERACTIVE
     bob = file_keys.Creds('bob@example.com', 'secret1')
     alice = file_keys.Creds('alice@example.com', 'secret2')
     tmp = tempfile.NamedTemporaryFile()
     kf = file_keys.KeyFile.create(path=tmp.name)
-    kf = kf.add_key_custodian(bob)  # v0
-    kf = kf.add_key_custodian(alice, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])  # v1
+    kf = kf.add_key_custodian(bob)
+    kf = kf.add_key_custodian(alice, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
     assert kf.check_creds(bob)
     assert kf.check_creds(alice)
     assert not kf.check_creds(file_keys.Creds('bob@example.com', 'wrong'))
@@ -218,7 +430,7 @@ def test_set_passphrase_with_kdf_params(_fast_crypto):
     bob = file_keys.Creds('bob@example.com', 'secret1')
     tmp = tempfile.NamedTemporaryFile()
     kf = file_keys.KeyFile.create(path=tmp.name)
-    kf = kf.add_key_custodian(bob)  # v0 custodian
+    kf = kf.add_key_custodian(bob)
     kf = kf.add_domain('prod', bob.name)
     kf = kf.set_secret('prod', 'db-pass', 'hunter2')
     # Change passphrase with explicit KDF params
@@ -328,7 +540,7 @@ def test_decrypt_as_name_mismatch(_fast_crypto):
 
 
 def test_raw_key_custodian(_fast_crypto):
-    """Test raw-key (v2) custodian creation, encrypt/decrypt, and round-trip."""
+    """Test raw-key custodian creation, encrypt/decrypt, and round-trip."""
     from pocket_protector.file_keys import generate_raw_passphrase, is_raw_passphrase, _KeyCustodian
     passphrase = generate_raw_passphrase()
     assert is_raw_passphrase(passphrase)
@@ -340,7 +552,7 @@ def test_raw_key_custodian(_fast_crypto):
     # Round-trip through data
     data = kc.as_data()
     kc2 = _KeyCustodian.from_data(creds.name, data)
-    assert kc2._raw_key is True
+    assert kc2.key.raw_key is True
     # Encrypt/decrypt
     enc = kc.encrypt_for(b'secret-data')
     dec = kc2.decrypt_as(creds, enc)
@@ -356,8 +568,8 @@ def test_raw_key_in_keyfile(_fast_crypto):
 
     tmp = tempfile.NamedTemporaryFile()
     kf = file_keys.KeyFile.create(path=tmp.name)
-    kf = kf.add_key_custodian(bob)  # v0
-    kf = kf.add_raw_key_custodian(raw_creds)  # v2
+    kf = kf.add_key_custodian(bob)
+    kf = kf.add_raw_key_custodian(raw_creds)
     kf = kf.add_domain('dev', bob.name)
     kf = kf.add_owner('dev', raw_creds.name, bob)
     kf = kf.set_secret('dev', 'db_pass', 'hunter2')
@@ -375,29 +587,28 @@ def test_raw_key_in_keyfile(_fast_crypto):
     assert kf2.check_creds(bob)
 
 
-def test_v0_v1_v2_coexistence(_fast_crypto):
-    """Test all three custodian versions coexist in one KeyFile."""
+def test_default_explicit_and_raw_custodians_coexist(_fast_crypto):
+    """Default-KDF, explicit-KDF and raw-key custodians coexist in one KeyFile."""
     from pocket_protector.file_keys import KDF_INTERACTIVE, generate_raw_passphrase
-    v0_creds = file_keys.Creds('v0@example.com', 'pass0')
-    v1_creds = file_keys.Creds('v1@example.com', 'pass1')
-    raw_pass = generate_raw_passphrase()
-    v2_creds = file_keys.Creds('v2@example.com', raw_pass)
+    default_creds = file_keys.Creds('default@example.com', 'pass0')
+    explicit_creds = file_keys.Creds('explicit@example.com', 'pass1')
+    raw_creds = file_keys.Creds('raw@example.com', generate_raw_passphrase())
 
     tmp = tempfile.NamedTemporaryFile()
     kf = file_keys.KeyFile.create(path=tmp.name)
-    kf = kf.add_key_custodian(v0_creds)
-    kf = kf.add_key_custodian(v1_creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
-    kf = kf.add_raw_key_custodian(v2_creds)
+    kf = kf.add_key_custodian(default_creds)
+    kf = kf.add_key_custodian(explicit_creds, opslimit=KDF_INTERACTIVE[0], memlimit=KDF_INTERACTIVE[1])
+    kf = kf.add_raw_key_custodian(raw_creds)
 
-    kf = kf.add_domain('shared', v0_creds.name)
-    kf = kf.add_owner('shared', v1_creds.name, v0_creds)
-    kf = kf.add_owner('shared', v2_creds.name, v0_creds)
+    kf = kf.add_domain('shared', default_creds.name)
+    kf = kf.add_owner('shared', explicit_creds.name, default_creds)
+    kf = kf.add_owner('shared', raw_creds.name, default_creds)
     kf = kf.set_secret('shared', 'token', 'abc123')
 
     kf.write()
     kf2 = file_keys.KeyFile.from_file(tmp.name)
     assert kf2 == kf
-    for c in (v0_creds, v1_creds, v2_creds):
+    for c in (default_creds, explicit_creds, raw_creds):
         assert kf2.decrypt_domain('shared', c)['token'] == 'abc123'
         assert kf2.check_creds(c)
 
@@ -409,7 +620,6 @@ def test_raw_key_invalid_passphrase(_fast_crypto):
     with pytest.raises(file_keys.PPError):
         _KeyCustodian.from_raw_creds(bad_creds)
 
-import base64
 
 
 def test_decode_unsupported_version(_fast_crypto):
@@ -465,12 +675,13 @@ def test_v1_kdf_params_bounded(monkeypatch):
 
 def test_pwdkm_trailing_bytes_rejected(_fast_crypto):
     creds = file_keys.Creds('user@example.com', 'passphrase')
-    v1 = file_keys._KeyCustodian.from_creds(
+    pq = file_keys._KeyCustodian.from_creds(
         creds, opslimit=file_keys.KDF_INTERACTIVE[0], memlimit=file_keys.KDF_INTERACTIVE[1])
     payloads = [
         b'\x00' + b'\x00' * 40,
-        base64.b64decode(v1.as_data()['pwdkm']),
+        b'\x01' + struct.pack('<II', *file_keys.KDF_INTERACTIVE) + b'\x00' * 40,
         b'\x02' + b'\x00' * 40,
+        base64.b64decode(pq.as_data()['pwdkm']),
     ]
     for raw in payloads:
         data = {'pwdkm': base64.b64encode(raw + b'tail').decode('utf8')}
@@ -478,7 +689,7 @@ def test_pwdkm_trailing_bytes_rejected(_fast_crypto):
             file_keys._KeyCustodian.from_data(creds.name, data)
 
 
-@pytest.mark.parametrize('version, expected', [(0, 41), (1, 49), (2, 41)])
+@pytest.mark.parametrize('version, expected', [(0, 41), (1, 49), (2, 41), (3, 1242)])
 def test_pwdkm_short_payloads_rejected(version, expected):
     # A version byte alone must fail before unpacking costs or constructing keys.
     data = {'pwdkm': base64.b64encode(bytes([version])).decode('utf8')}
@@ -722,3 +933,20 @@ def test_oversized_contents_rejected(tmp_path, monkeypatch):
     big.write_text('x' * 101, encoding='utf8')
     with pytest.raises(file_keys.PPError, match='exceed'):
         file_keys.KeyFile.from_file(str(big))
+
+
+def test_passphrase_change_keeps_staged_key(tmp_path, _fast_crypto):
+    fx = LEGACY_FIXTURE
+    kf = _staged_legacy(tmp_path).apply_rotation([fx['kurt'], fx['mh']])
+    assert not kf.has_staged_key(MH_PQ.name)
+    kf = kf.stage_key(MH_PQ, new_passphrase='mh-staged')
+    staged = _yaml_load(kf.get_contents())['key-custodians'][MH_PQ.name]['pwdkm-next']
+    mh_now = file_keys.Creds(MH_PQ.name, 'mh-now')
+    kf = _reload(kf.set_key_custodian_passphrase(MH_PQ, mh_now.passphrase))
+    assert kf.has_staged_key(MH_PQ.name)
+    assert _yaml_load(kf.get_contents())['key-custodians'][MH_PQ.name]['pwdkm-next'] == staged
+    assert dict(kf.decrypt_domain('prod', mh_now)) == fx['secrets']['prod']
+    # the staged key, with the passphrase it was staged with, takes over at apply
+    applied = _reload(kf.apply_rotation([fx['kurt'], mh_now]))
+    mh_staged = file_keys.Creds(MH_PQ.name, 'mh-staged')
+    assert dict(applied.decrypt_domain('prod', mh_staged)) == fx['secrets']['prod']

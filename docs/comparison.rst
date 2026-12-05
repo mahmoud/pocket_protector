@@ -22,8 +22,9 @@ Core design principles:
 * **Multi-user, multi-domain.** Key custodians hold passphrases.
   Domains partition secrets by environment (dev/staging/prod). Anyone
   can *add* a secret; only authorized custodians can *read* them.
-* **Cryptographically strong.** Argon2id KDF, Curve25519 two-key
-  encryption, NaCl SealedBox. No custom crypto.
+* **Cryptographically strong.** Argon2id KDF, post-quantum hybrid
+  (X-Wing: ML-KEM-768 + X25519) HPKE encryption via pyca/cryptography.
+  No custom crypto.
 * **Git-native.** The file format is designed for ``git diff``,
   ``git blame``, ``git log``.
 * **Audit log.** Human-readable, append-only log of all operations,

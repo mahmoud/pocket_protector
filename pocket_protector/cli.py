@@ -37,16 +37,11 @@ def _sanitize_for_terminal(text):
 
 DEFAULT_ENV_PREFIX = 'PPROTECT'
 
-_LEGACY_WRITE_NOTE = (
-    'note: pocket_protector 26.5 makes legacy-format files read-only until'
-    ' they are moved to the post-quantum (PQ) format; see'
-    ' https://pocket-protector.readthedocs.io/en/latest/rotation.html')
-
 _STAGED_KEY_NOTE = (
     'note: %s has a staged key (pprotect rotate stage) that still uses the'
     ' passphrase chosen when it was staged; it replaces this key at rotate'
-    ' apply. Re-run rotate stage with pocket_protector 26.5 to stage a key'
-    ' for the new passphrase.')
+    ' apply. Run pprotect rotate stage again to stage a key for the new'
+    ' passphrase.')
 
 
 def _note_staged_key(wkf, name):
@@ -249,6 +244,25 @@ def _get_cmd(prepare=False):
     domains.add(rm_owner)
     domains.add(rm_domain)
     cmd.add(domains)
+
+    # Key Rotation (stage, status, apply, retire)
+    rotate = Command(None, name='rotate',
+                     doc='key rotation: stage, status, apply, retire'
+                         ' (also moves legacy files to the PQ format)')
+    rotate.add(rotate_stage, name='stage',
+               doc='stage a new key for yourself; it takes effect at the next rotate apply')
+    rotate.add(rotate_status, name='status',
+               doc="show each custodian's keys and whether rotate apply can run")
+    rotate.add(rotate_apply, name='apply',
+               doc='rotate every domain key and promote staged keys'
+                   ' (moves legacy files to the PQ format)')
+    retire = Command(rotate_retire, name='retire',
+                     doc='delete previous custodian keys kept after rotate apply')
+    retire.add('--all', parse_as=True, doc='retire every previous key')
+    rotate.add(retire)
+    rotation = CommandGroup('Key Rotation')
+    rotation.add(rotate)
+    cmd.add(rotation)
 
     # Secret Management (create, list, update, delete)
     secrets = CommandGroup('Secret Management')
@@ -469,6 +483,81 @@ def migrate_owner(wkf, creds):
     return wkf.migrate_owner(new_owner, creds)
 
 
+def rotate_stage(wkf, key_type=None):
+    'stage a new key for yourself; it takes effect at the next rotate apply'
+    from .file_keys import KDF_INTERACTIVE, KDF_SENSITIVE, generate_raw_passphrase
+    user_id = prompt('User email: ')
+    passphrase = prompt.secret('Current passphrase: ', confirm=False)
+    creds = Creds(user_id, passphrase)
+    _check_creds(wkf, creds)
+    key_type = _validate_key_type(key_type)
+    if key_type == 'raw':
+        new_passphrase = generate_raw_passphrase()
+        if not _show_raw_key_and_confirm(new_passphrase):
+            echo('Aborting. Key was not confirmed.')
+            return None
+        ret = wkf.stage_key(creds, new_passphrase=new_passphrase, raw_key=True)
+    elif key_type is None and wkf.get_custodian_key_type(creds.name) == 'raw':
+        echo('Keeping your current raw key (new salt). Use --key-type raw to generate a new one.')
+        ret = wkf.stage_key(creds)
+    else:
+        new_passphrase = prompt.secret('New passphrase (blank to keep current): ', confirm=True)
+        opslimit = memlimit = None
+        if key_type == 'fast':
+            opslimit, memlimit = KDF_INTERACTIVE
+        elif key_type == 'hard':
+            opslimit, memlimit = KDF_SENSITIVE
+        ret = wkf.stage_key(creds, new_passphrase=new_passphrase or None,
+                            raw_key=False if key_type else None,
+                            opslimit=opslimit, memlimit=memlimit)
+    echo('Staged. It takes effect when an owner runs: pprotect rotate apply')
+    return ret
+
+
+def rotate_apply(wkf, creds, non_interactive):
+    'rotate every domain key and promote staged keys (moves legacy files to the PQ format)'
+    status = wkf.get_rotation_status()
+    if status['blockers']:
+        raise UsageError('cannot apply rotation:\n  - ' + '\n  - '.join(
+            _sanitize_for_terminal(b) for b in status['blockers']), 1)
+    creds_list = [creds]
+    while True:
+        covered = set()
+        for c in creds_list:
+            covered.update(wkf.get_custodian_domains(c.name))
+        uncovered = sorted(set(wkf.get_domain_names()) - covered)
+        if not uncovered:
+            break
+        needed = _sanitize_for_terminal(', '.join(uncovered))
+        if non_interactive:
+            raise UsageError('rotation needs credentials from an owner of: %s'
+                             ' (run interactively to enter them)' % needed, 1)
+        echo('Still need an owner of: %s' % needed)
+        owner = Creds(prompt('Owner email: '), prompt.secret('Owner passphrase: ', confirm=False))
+        _check_creds(wkf, owner)
+        if not set(wkf.get_custodian_domains(owner.name)) & set(uncovered):
+            echo('%s owns none of those domains.' % _sanitize_for_terminal(owner.name))
+            continue
+        creds_list.append(owner)
+
+    if wkf.is_legacy:
+        echo('Converting to the post-quantum (PQ) format; pocket_protector'
+             ' 26.4.x and earlier can no longer read this file.')
+    if status['dropped_at_apply']:
+        echo(_sanitize_for_terminal('Removing unstaged key custodians who own no domains: %s'
+                                    % ', '.join(status['dropped_at_apply'])))
+    echo('Secret values encrypted under earlier keys stay readable in version-control'
+         ' history; rotate the secret values themselves if that history may have leaked.')
+    return wkf.apply_rotation(creds_list)
+
+
+def rotate_retire(wkf, all=False):
+    'delete previous custodian keys kept after rotate apply'
+    if all:
+        return wkf.retire_previous_keys(None)
+    name = prompt('Custodian email: ')
+    return wkf.retire_previous_keys([name])
+
 
 _VALID_SHELL_IDENTIFIER = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
@@ -675,6 +764,30 @@ def list_audit_log(file):
     return
 
 
+def rotate_status(kf):
+    "show each custodian's keys and whether rotate apply can run"
+    status = kf.get_rotation_status()
+    lines = ['format: %s' % ('legacy (X25519)' if status['format'] == 'legacy'
+                             else 'post-quantum (PQ)'),
+             'custodians:']
+    for c in status['custodians']:
+        line = '  %s: %s key' % (c['name'], 'PQ' if c['key_format'] == 'pq' else 'legacy')
+        if c['created']:
+            line += ' ' + c['created']
+        if c['staged_created']:
+            line += '; staged PQ key ' + c['staged_created']
+        if c['previous_created']:
+            line += '; previous key ' + c['previous_created']
+        lines.append(line)
+    if status['blockers']:
+        lines.append('apply: blocked')
+        lines.extend('  - ' + b for b in status['blockers'])
+    else:
+        lines.append('apply: ready')
+    echo('\n'.join(_sanitize_for_terminal(line) for line in lines))
+    return
+
+
 def list_user_secrets(kf, creds):
     'display domains and secrets accessible to the authenticated user'
     owned = kf.get_custodian_domains(creds.name)
@@ -754,9 +867,6 @@ def mw_write_kf(next_, kf, confirm):
             sys.exit(0)
 
     modified_kf.write()
-    # every file this release writes is legacy-format (PQ files are refused
-    # at load); read commands never reach this middleware
-    echo.err(_LEGACY_WRITE_NOTE)
 
     return
 

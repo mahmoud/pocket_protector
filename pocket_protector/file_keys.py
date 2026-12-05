@@ -3,9 +3,15 @@ Functions and classes for dealing with a checked-in file,
 protected.yaml, which stores secret data securely.
 
 There are two public classes: KeyFile, and Creds.
+
+Two object formats exist. The legacy (X25519) format (NaCl SealedBox,
+object version byte 0, pwdkm v0-v2) is read-only. The post-quantum (PQ)
+format (HPKE with X-Wing, object version byte 3, pwdkm v3) is the only
+one written. A file never mixes the two.
 '''
 import os
 import re
+import hmac
 import base64
 import collections
 import datetime
@@ -14,10 +20,12 @@ import struct
 from io import StringIO
 
 import attr
-import nacl.utils
-import nacl.public
-import nacl.secret
-import nacl.pwhash
+import nacl.public  # legacy (X25519) reads only
+import nacl.exceptions
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hpke
+from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 import schema
 import ruamel.yaml
 from ._vendor.dictutils import OMD
@@ -60,11 +68,11 @@ _FILE_SCHEMA = schema.Schema(_as_d(
     "key-custodians": _as_d({
         schema.Optional(schema.Regex(_PRINTABLE_NAME_RE)): _as_d({
             "pwdkm": str,
-            # written by pocket_protector 26.5's staged key rotation;
-            # carried verbatim, never interpreted by this release
             schema.Optional("pwdkm-created"): str,
             schema.Optional("pwdkm-next"): str,
             schema.Optional("pwdkm-next-created"): str,
+            schema.Optional("pwdkm-prev"): str,
+            schema.Optional("pwdkm-prev-created"): str,
             schema.Optional(_ANNOTATION_KEY): object,
         }),
     }),
@@ -72,6 +80,8 @@ _FILE_SCHEMA = schema.Schema(_as_d(
     schema.Optional(schema.Regex(_DOMAIN_NAME_RE)): _as_d({
         "meta": _as_d({
             "owners": _as_d({schema.Optional(schema.Regex(_PRINTABLE_NAME_RE)): str}),
+            schema.Optional("owners-prev"): _as_d(
+                {schema.Optional(schema.Regex(_PRINTABLE_NAME_RE)): str}),
             "public-key": str,
             schema.Optional(_ANNOTATION_KEY): object,
         }),
@@ -111,18 +121,20 @@ def _check_domain_name(name):
     raise PPError('invalid domain name %r: %s' % (name, reason))
 
 
-# KDF difficulty levels (opslimit, memlimit)
-KDF_SENSITIVE = (nacl.pwhash.argon2id.OPSLIMIT_SENSITIVE, nacl.pwhash.argon2id.MEMLIMIT_MODERATE)  # ~0.8s, 256MB - production default
-KDF_INTERACTIVE = (nacl.pwhash.argon2id.OPSLIMIT_INTERACTIVE, nacl.pwhash.argon2id.MEMLIMIT_INTERACTIVE)  # ~0.1s, 64MB - dev/testing
+# KDF difficulty levels (opslimit, memlimit in bytes)
+KDF_SENSITIVE = (4, 268435456)  # ~0.8s, 256 MiB - production default
+KDF_INTERACTIVE = (2, 67108864)  # ~0.1s, 64 MiB - dev/testing
 
-# Load-time ceiling for stored v1 KDF cost parameters. A hostile edit to
+# Load-time bounds for stored KDF cost parameters. A hostile edit to
 # protected.yaml must not be able to OOM/stall a loader (PP-003).
-KDF_OPSLIMIT_MAX = nacl.pwhash.argon2id.OPSLIMIT_SENSITIVE  # 4
-KDF_MEMLIMIT_MAX = nacl.pwhash.argon2id.MEMLIMIT_SENSITIVE  # 1 GiB
+KDF_OPSLIMIT_MAX = 4
+KDF_MEMLIMIT_MAX = 1073741824  # 1 GiB
+KDF_OPSLIMIT_MIN = 1
+KDF_MEMLIMIT_MIN = 8192
 
 # Load-time ceilings for hostile protected.yaml (audit YAML-DOS-001): the
 # format never uses anchors/aliases and nests at most ~4 levels.
-MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB; ~200 bytes per secret gives ~50x headroom
+MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB; ~1.6 KB per PQ secret gives room for ~6,000 secrets
 MAX_YAML_DEPTH = 100
 
 # Raw key passphrase format: P<64 hex chars>P
@@ -130,9 +142,34 @@ MAX_YAML_DEPTH = 100
 _RAW_KEY_RE = re.compile(r'^P([0-9a-f]{64})P$')
 KDF_RAW_KEY = 'raw'  # sentinel for raw-key custodians
 
-# Keep module-level defaults for backward compat (v0 custodians use these)
+# Module-level KDF defaults: legacy pwdkm v0 custodians derive with these,
+# and new passphrase keys store them explicitly.
 OPSLIMIT = KDF_SENSITIVE[0]
 MEMLIMIT = KDF_SENSITIVE[1]
+
+# Post-quantum (PQ) format: HPKE with X-Wing (ML-KEM-768 + X25519),
+# draft-connolly-cfrg-xwing-kem.
+_SUITE = hpke.Suite(hpke.KEM.MLKEM768_X25519, hpke.KDF.HKDF_SHA256,
+                    hpke.AEAD.CHACHA20_POLY1305)
+_XWING_PK_SIZE = 1216
+_MLKEM768_PK_SIZE = 1184
+_V_LEGACY, _V_PQ = 0, 3
+_PWDKM_V3_SIZE = 1242
+
+_LEGACY_WRITE_MSG = (
+    'cannot {action}: {path} uses the legacy (X25519) format, which this'
+    ' release reads but no longer writes. To move it to the post-quantum'
+    ' (PQ) format, each key custodian runs `pprotect rotate stage`, then'
+    ' owners run `pprotect rotate apply`. To keep writing the legacy format,'
+    ' use pocket_protector 26.4.4 or a later 26.4.x release; those work'
+    ' until `pprotect rotate apply` converts the file.')
+
+_MIXED_MSG = (
+    '{path} mixes legacy (X25519) and post-quantum (PQ) format objects'
+    ' ({detail}); a PQ-format file never accepts legacy-format objects.'
+    ' Was a branch from before `pprotect rotate apply` merged?')
+
+_DECRYPT_FAILED_MSG = 'decryption failed: wrong key, or tampered or misplaced ciphertext'
 
 
 def _env_flag(name, default=False):
@@ -141,6 +178,10 @@ def _env_flag(name, default=False):
     if value is None:
         return default
     return value.strip().lower() in ('1', 'true', 'yes')
+
+
+def _now_str():
+    return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 # NOTE: this is a public class since it must be passed in
@@ -183,11 +224,11 @@ def _kdf(creds, salt, opslimit=None, memlimit=None):
     valet_key = hashlib.sha512(passphrase + salt + name).digest()
     # valet key can be used to share credentials
     # without exposing password
-    return nacl.pwhash.argon2id.kdf(
-        nacl.public.PrivateKey.SIZE,
-        valet_key, hashlib.sha512(salt + name).digest()[:16],
-        opslimit=opslimit if opslimit is not None else OPSLIMIT,
-        memlimit=memlimit if memlimit is not None else MEMLIMIT)
+    ops = opslimit if opslimit is not None else OPSLIMIT
+    mem = memlimit if memlimit is not None else MEMLIMIT
+    # byte-identical to libsodium's crypto_pwhash_argon2id (lanes=1, KiB)
+    return Argon2id(salt=hashlib.sha512(salt + name).digest()[:16], length=32,
+                    iterations=ops, lanes=1, memory_cost=mem // 1024).derive(valet_key)
 
 
 def _kdf_raw(creds, salt):
@@ -195,7 +236,7 @@ def _kdf_raw(creds, salt):
     No argon2 — the passphrase IS the entropy.'''
     name = creds.name.encode('utf8')
     passphrase = creds.passphrase.encode('utf8')
-    return hashlib.sha512(passphrase + salt + name).digest()[:nacl.public.PrivateKey.SIZE]
+    return hashlib.sha512(passphrase + salt + name).digest()[:32]
 
 
 def generate_raw_passphrase():
@@ -208,230 +249,307 @@ def is_raw_passphrase(passphrase):
     return bool(_RAW_KEY_RE.match(passphrase))
 
 
+def _xwing_keypair(seed):
+    'X-Wing KeyGen from a 32-byte seed: (private key, 1216-byte public key)'
+    if len(seed) != 32:
+        raise PPError('invalid post-quantum (PQ) key seed')
+    expanded = hashlib.shake_256(seed).digest(96)
+    mlkem_key = mlkem.MLKEM768PrivateKey.from_seed_bytes(expanded[:64])
+    x25519_key = x25519.X25519PrivateKey.from_private_bytes(expanded[64:])
+    public = (mlkem_key.public_key().public_bytes_raw()
+              + x25519_key.public_key().public_bytes_raw())
+    return hpke.MLKEM768X25519PrivateKey(mlkem_key, x25519_key), public
+
+
+def _xwing_private_key(seed):
+    return _xwing_keypair(seed)[0]
+
+
+def _xwing_public_bytes(seed):
+    return _xwing_keypair(seed)[1]
+
+
+def _xwing_public_key(pk_bytes):
+    if len(pk_bytes) != _XWING_PK_SIZE:
+        raise PPError('invalid post-quantum (PQ) public key')
+    try:
+        return hpke.MLKEM768X25519PublicKey(
+            mlkem.MLKEM768PublicKey.from_public_bytes(pk_bytes[:_MLKEM768_PK_SIZE]),
+            x25519.X25519PublicKey.from_public_bytes(pk_bytes[_MLKEM768_PK_SIZE:]))
+    except ValueError:
+        raise PPError('invalid post-quantum (PQ) public key')
+
+
+def _info(purpose, domain_name, item_name):
+    '''HPKE info binding a PQ ciphertext to its place in the file, so a
+    wrap or secret moved to another name or domain fails to decrypt.'''
+    return (b'pocket_protector/pq/' + purpose + b'\0'
+            + domain_name.encode('utf8') + b'\0' + item_name.encode('utf8'))
+
+
 def _decode(b64):
     '''
-    assert everything is version 0
-    later on for e.g. algorithm flexibility
-    version 1, 2, 3 could be added with object
-    specific encoder / decoder
-    (this would be a lot of code work, but the files would
-    be forwards compatible, and backwards can at least
-    detect the problem and notify the user cleanly)
+    Decode a base64 object into (version, payload). Version 0 is the
+    legacy (X25519) format, version 3 the post-quantum (PQ) format; any
+    other version byte is refused cleanly.
     '''
     raw = base64.b64decode(b64)
-    if raw[:1] == b'\0':
-        return raw[1:]
-    raise PPError('version %s object not supported' % ord(raw[:1]))
+    if raw[:1] in (b'\x00', b'\x03'):
+        return raw[0], raw[1:]
+    raise PPError('version %s object not supported' % (raw[0] if raw else 'missing'))
 
 
-def _encode(raw):
-    'add version 0 byte to everything'
-    return base64.b64encode(b'\0' + raw).decode('utf8')
+def _encode(version, raw):
+    return base64.b64encode(bytes([version]) + raw).decode('utf8')
 
 
-_PQ_FORMAT_MSG = ("{path} uses the post-quantum (PQ) format written by"
-                  " pocket_protector 26.5.0 or later; upgrade to read it:"
-                  " pip install 'pocket_protector>=26.5'")
+class _MixedFormatError(PPError):
+    'raised by object parsers; KeyFile adds the path'
 
 
-def _is_pq_object(b64):
-    'whether a base64 object string starts with the post-quantum (PQ) version byte, 3'
-    try:
-        return isinstance(b64, str) and base64.b64decode(b64[:4])[:1] == b'\x03'
-    except ValueError:  # binascii.Error: not base64; left to the schema and parsers
-        return False
+def _check_kdf_params(name, opslimit, memlimit):
+    if opslimit < KDF_OPSLIMIT_MIN or memlimit < KDF_MEMLIMIT_MIN:
+        raise PPError('custodian %r stored KDF params below minimum' % name)
+    if ((opslimit > KDF_OPSLIMIT_MAX or memlimit > KDF_MEMLIMIT_MAX)
+            and not _env_flag('PPROTECT_TRUST_KDF_PARAMS')):
+        raise PPError('custodian %r stored KDF params exceed limits:'
+                      ' opslimit=%r (max %r), memlimit=%r (max %r);'
+                      ' set PPROTECT_TRUST_KDF_PARAMS=1 to load anyway'
+                      % (name, opslimit, KDF_OPSLIMIT_MAX, memlimit, KDF_MEMLIMIT_MAX))
 
 
-def _uses_pq_format(contents):
+class _UnlockedKey(object):
+    'a private key, legacy (X25519 SealedBox) or post-quantum (PQ, HPKE)'
+    __slots__ = ('version', 'private')
+
+    def __init__(self, version, private):
+        self.version = version
+        self.private = private
+
+    def open(self, blob, info=b''):
+        try:
+            if self.version == _V_PQ:
+                return _SUITE.decrypt(blob, self.private, info=info)
+            return nacl.public.SealedBox(self.private).decrypt(blob)
+        except (InvalidTag, nacl.exceptions.CryptoError):
+            raise PPError(_DECRYPT_FAILED_MSG)
+
+
+@attr.s(frozen=True)
+class _CustodianKey(object):
     '''
-    Whether loaded, not yet validated, file contents hold anything only
-    pocket_protector 26.5+ writes once `rotate apply` has run: post-quantum
-    (PQ) objects (version byte 3) or previous-key fields. A staged key
-    (pwdkm-next) is not a marker: legacy files carry those. Accepts any
-    shape; malformed input is the schema's to reject.
+    One pwdkm payload: a passphrase-derived (or raw-key) public key plus
+    the salt and KDF params needed to re-derive its private half.
+
+    pwdkm layouts (first byte is the version):
+      v0: salt(8) | x25519 pk(32), module-default KDF          (legacy)
+      v1: ops <I | mem <I | salt(8) | x25519 pk(32)            (legacy)
+      v2: salt(8) | x25519 pk(32), raw key                     (legacy)
+      v3: kdf(1) 0=argon2id 1=raw | ops <I | mem <I | salt(16) | X-Wing pk(1216)
     '''
-    if not isinstance(contents, dict):
-        return False
-    custodians = contents.get('key-custodians')
-    if isinstance(custodians, dict):
-        for custodian in custodians.values():
-            if not isinstance(custodian, dict):
-                continue
-            if ('pwdkm-prev' in custodian or 'pwdkm-prev-created' in custodian
-                    or _is_pq_object(custodian.get('pwdkm'))):
-                return True
-    for name, domain in contents.items():
-        if (name in ('key-custodians', 'audit-log') or not isinstance(domain, dict)
-                or (isinstance(name, str) and name.startswith('x-'))):
-            continue
-        blobs = [val for key, val in domain.items()
-                 if isinstance(key, str) and key.startswith('secret-')]
-        meta = domain.get('meta')
-        if isinstance(meta, dict):
-            if 'owners-prev' in meta:
-                return True
-            blobs.append(meta.get('public-key'))
-            owners = meta.get('owners')
-            if isinstance(owners, dict):
-                blobs.extend(owners.values())
-        if any(_is_pq_object(blob) for blob in blobs):
-            return True
-    return False
+    version = attr.ib()
+    salt = attr.ib()
+    public_key = attr.ib()
+    opslimit = attr.ib(default=None)
+    memlimit = attr.ib(default=None)
+    raw_key = attr.ib(default=False)
+
+    @property
+    def is_pq(self):
+        return self.version == _V_PQ
+
+    def kdf_type(self):
+        return 'raw' if self.raw_key else 'argon2id'
+
+    @classmethod
+    def new(cls, creds, raw_key=False, opslimit=None, memlimit=None):
+        'a fresh post-quantum (PQ) key; the KDF output is the X-Wing seed'
+        salt = os.urandom(16)
+        if raw_key:
+            if not is_raw_passphrase(creds.passphrase):
+                raise PPError('raw-key passphrase must match P<64 hex chars>P format')
+            opslimit = memlimit = None
+            seed = _kdf_raw(creds, salt)
+        else:
+            opslimit = OPSLIMIT if opslimit is None else opslimit
+            memlimit = MEMLIMIT if memlimit is None else memlimit
+            seed = _kdf(creds, salt, opslimit, memlimit)
+        return cls(version=_V_PQ, salt=salt, public_key=_xwing_public_bytes(seed),
+                   opslimit=opslimit, memlimit=memlimit, raw_key=bool(raw_key))
+
+    @classmethod
+    def from_b64(cls, name, b64):
+        raw = base64.b64decode(b64)
+        if not raw:
+            raise PPError('custodian %r pwdkm is empty' % name)
+        version = raw[0]
+
+        def check_len(expected):
+            if len(raw) != expected:
+                raise PPError('custodian %r pwdkm v%d: expected %d bytes, got %d'
+                              % (name, version, expected, len(raw)))
+
+        if version == 0:
+            check_len(41)
+            return cls(version=0, salt=raw[1:9], public_key=raw[9:41])
+        elif version == 1:
+            check_len(49)
+            opslimit, memlimit = struct.unpack_from('<II', raw, 1)
+            _check_kdf_params(name, opslimit, memlimit)
+            return cls(version=1, salt=raw[9:17], public_key=raw[17:49],
+                       opslimit=opslimit, memlimit=memlimit)
+        elif version == 2:
+            check_len(41)
+            return cls(version=2, salt=raw[1:9], public_key=raw[9:41], raw_key=True)
+        elif version == 3:
+            check_len(_PWDKM_V3_SIZE)
+            kdf = raw[1]
+            opslimit, memlimit = struct.unpack_from('<II', raw, 2)
+            salt, public_key = raw[10:26], raw[26:]
+            if kdf == 1:
+                if opslimit or memlimit:
+                    raise PPError('custodian %r raw PQ key has KDF params' % name)
+                opslimit = memlimit = None
+            elif kdf == 0:
+                _check_kdf_params(name, opslimit, memlimit)
+            else:
+                raise PPError('custodian %r pwdkm v3: unknown KDF type %d' % (name, kdf))
+            _xwing_public_key(public_key)
+            return cls(version=3, salt=salt, public_key=public_key,
+                       opslimit=opslimit, memlimit=memlimit, raw_key=(kdf == 1))
+        raise PPError('unsupported pwdkm version %s' % version)
+
+    def to_b64(self):
+        if self.version == 0:
+            raw = b'\x00' + self.salt + self.public_key
+        elif self.version == 1:
+            raw = (b'\x01' + struct.pack('<II', self.opslimit, self.memlimit)
+                   + self.salt + self.public_key)
+        elif self.version == 2:
+            raw = b'\x02' + self.salt + self.public_key
+        else:
+            raw = (b'\x03' + (b'\x01' if self.raw_key else b'\x00')
+                   + struct.pack('<II', self.opslimit or 0, self.memlimit or 0)
+                   + self.salt + self.public_key)
+        return base64.b64encode(raw).decode('utf8')
+
+    def unlock(self, creds):
+        'derive the private key; None if creds do not match this key'
+        if self.raw_key:
+            seed = _kdf_raw(creds, self.salt)
+        else:
+            # v0 keeps None params, which means the module defaults
+            seed = _kdf(creds, self.salt, self.opslimit, self.memlimit)
+        if self.is_pq:
+            private, public = _xwing_keypair(seed)
+        else:
+            private = nacl.public.PrivateKey(seed)
+            public = private.public_key.encode()
+        if not hmac.compare_digest(public, self.public_key):
+            return None
+        return _UnlockedKey(_V_PQ if self.is_pq else _V_LEGACY, private)
+
+    def seal(self, data, info):
+        return _SUITE.encrypt(data, _xwing_public_key(self.public_key), info=info)
 
 
 @attr.s(frozen=True)
 class _KeyCustodian(object):
     '''
     represents a key-custodian, who may be granted ownership
-    (aka the ability to decrypt secrets) in one or more domains
+    (aka the ability to decrypt secrets) in one or more domains.
+
+    Besides the current key, a custodian may have a staged key (next,
+    promoted at the next rotation apply) and a previous key (kept after
+    apply until retired).
     '''
     name = attr.ib()
-    _public_key = attr.ib()
-    _salt = attr.ib()
-    _opslimit = attr.ib(default=None)
-    _memlimit = attr.ib(default=None)
-    _raw_key = attr.ib(default=False)
-    # written by pocket_protector 26.5's staged rotation (and x-* annotations):
-    # carried verbatim, never parsed or used by this release
-    created = attr.ib(default=None)        # pwdkm-created
-    next_pwdkm = attr.ib(default=None)     # pwdkm-next, opaque text
-    next_created = attr.ib(default=None)   # pwdkm-next-created
+    key = attr.ib()
+    created = attr.ib(default=None)
+    next_key = attr.ib(default=None)
+    next_created = attr.ib(default=None)
+    prev_key = attr.ib(default=None)
+    prev_created = attr.ib(default=None)
     annotations = attr.ib(default=attr.Factory(dict))
-
-    def encrypt_for(self, bytes):
-        'encrypt the passed bytes so that this key-custodian can decrypt'
-        return nacl.public.SealedBox(self._public_key).encrypt(bytes)
-
-    def decrypt_as(self, creds, bytes):
-        'decrypt the passed bytes that were encrypted for this key-custodian'
-        if creds.name != self.name:
-            raise PPError('credential name mismatch: expected %r, got %r'
-                          % (self.name, creds.name))
-        if self._raw_key:
-            key_bytes = _kdf_raw(creds, self._salt)
-        else:
-            key_bytes = _kdf(creds, self._salt,
-                             opslimit=self._opslimit,
-                             memlimit=self._memlimit)
-        return nacl.public.SealedBox(
-            nacl.public.PrivateKey(key_bytes)).decrypt(bytes)
 
     @classmethod
     def from_creds(cls, creds, opslimit=None, memlimit=None):
         'create a new user based on new credentials'
-        salt = os.urandom(8)
-        private_key = nacl.public.PrivateKey(_kdf(creds, salt,
-                                                  opslimit=opslimit,
-                                                  memlimit=memlimit))
-        return cls(
-            name=creds.name, public_key=private_key.public_key, salt=salt,
-            opslimit=opslimit, memlimit=memlimit, raw_key=False)
+        return cls(name=creds.name,
+                   key=_CustodianKey.new(creds, opslimit=opslimit, memlimit=memlimit),
+                   created=_now_str())
+
     @classmethod
     def from_raw_creds(cls, creds):
         'create a new user from a raw-key (P<64hex>P) passphrase'
-        if not is_raw_passphrase(creds.passphrase):
-            raise PPError('raw-key passphrase must match P<64 hex chars>P format')
-        salt = os.urandom(8)
-        private_key = nacl.public.PrivateKey(_kdf_raw(creds, salt))
-        return cls(
-            name=creds.name, public_key=private_key.public_key, salt=salt,
-            opslimit=None, memlimit=None, raw_key=True)
+        return cls(name=creds.name, key=_CustodianKey.new(creds, raw_key=True),
+                   created=_now_str())
 
     @classmethod
     def from_data(cls, name, data):
-        carried = dict(
-            created=data.get('pwdkm-created'), next_pwdkm=data.get('pwdkm-next'),
-            next_created=data.get('pwdkm-next-created'),
+        def opt_key(field):
+            if field not in data:
+                return None
+            key = _CustodianKey.from_b64(name, data[field])
+            if not key.is_pq:
+                raise PPError('custodian %r: staged and previous keys must use'
+                              ' the post-quantum (PQ) format' % name)
+            return key
+
+        def opt_str(field):
+            return str(data[field]) if field in data else None
+
+        key = _CustodianKey.from_b64(name, data['pwdkm'])
+        prev_key = opt_key('pwdkm-prev')
+        if prev_key is not None and not key.is_pq:
+            raise PPError('custodian %r: staged and previous keys must use'
+                          ' the post-quantum (PQ) format' % name)
+        return cls(
+            name=name, key=key, created=opt_str('pwdkm-created'),
+            next_key=opt_key('pwdkm-next'), next_created=opt_str('pwdkm-next-created'),
+            prev_key=prev_key, prev_created=opt_str('pwdkm-prev-created'),
             annotations={k: v for k, v in data.items() if k.startswith('x-')})
-        # password derived key material
-        raw = base64.b64decode(data['pwdkm'])
-        version = raw[0]
-        if version == 0:
-            # v0: version(1) + salt(8) + pubkey(32)
-            if len(raw) != 41:
-                raise PPError('custodian %r pwdkm v%d: expected %d bytes, got %d'
-                              % (name, version, 41, len(raw)))
-            payload = raw[1:]
-            salt, public_key = payload[:8], payload[8:8 + nacl.public.PublicKey.SIZE]
-            return cls(
-                name=name, public_key=nacl.public.PublicKey(public_key),
-                salt=salt, opslimit=None, memlimit=None, **carried)
-        elif version == 1:
-            # v1: version(1) + opslimit(4 LE) + memlimit(4 LE) + salt(8) + pubkey(32)
-            if len(raw) != 49:
-                raise PPError('custodian %r pwdkm v%d: expected %d bytes, got %d'
-                              % (name, version, 49, len(raw)))
-            opslimit, memlimit = struct.unpack_from('<II', raw, 1)
-            if ((opslimit > KDF_OPSLIMIT_MAX or memlimit > KDF_MEMLIMIT_MAX)
-                    and not _env_flag('PPROTECT_TRUST_KDF_PARAMS')):
-                raise PPError('custodian %r stored KDF params exceed limits:'
-                              ' opslimit=%r (max %r), memlimit=%r (max %r);'
-                              ' set PPROTECT_TRUST_KDF_PARAMS=1 to load anyway'
-                              % (name, opslimit, KDF_OPSLIMIT_MAX, memlimit, KDF_MEMLIMIT_MAX))
-            payload = raw[9:]
-            salt, public_key = payload[:8], payload[8:8 + nacl.public.PublicKey.SIZE]
-            return cls(
-                name=name, public_key=nacl.public.PublicKey(public_key),
-                salt=salt, opslimit=opslimit, memlimit=memlimit, raw_key=False,
-                **carried)
-        elif version == 2:
-            # v2: version(1) + salt(8) + pubkey(32) - raw key, no argon2
-            if len(raw) != 41:
-                raise PPError('custodian %r pwdkm v%d: expected %d bytes, got %d'
-                              % (name, version, 41, len(raw)))
-            payload = raw[1:]
-            salt, public_key = payload[:8], payload[8:8 + nacl.public.PublicKey.SIZE]
-            return cls(
-                name=name, public_key=nacl.public.PublicKey(public_key),
-                salt=salt, opslimit=None, memlimit=None, raw_key=True, **carried)
-        else:
-            raise PPError('unsupported pwdkm version %s' % version)
 
     def as_data(self):
-        if self._raw_key:
-            # v2 format
-            raw = b'\x02' + self._salt + self._public_key.encode()
-        elif self._opslimit is not None and self._memlimit is not None:
-            # v1 format
-            raw = (b'\x01'
-                   + struct.pack('<II', self._opslimit, self._memlimit)
-                   + self._salt + self._public_key.encode())
-        else:
-            # v0 format (backward compat)
-            raw = b'\x00' + self._salt + self._public_key.encode()
-        data = collections.OrderedDict([('pwdkm', base64.b64encode(raw).decode('utf8'))])
-        for field, val in (('pwdkm-created', self.created), ('pwdkm-next', self.next_pwdkm),
-                           ('pwdkm-next-created', self.next_created)):
-            if val is not None:
-                data[field] = val
+        fields = [('pwdkm', self.key), ('pwdkm-created', self.created),
+                  ('pwdkm-next', self.next_key), ('pwdkm-next-created', self.next_created),
+                  ('pwdkm-prev', self.prev_key), ('pwdkm-prev-created', self.prev_created)]
+        data = collections.OrderedDict()
+        for field, val in fields:
+            if val is None:
+                continue
+            data[field] = val.to_b64() if isinstance(val, _CustodianKey) else val
         data.update(sorted(self.annotations.items()))
         return data
 
+    def unlock(self, creds):
+        "return (slot, _UnlockedKey), slot being 'current' or 'prev'"
+        if creds.name != self.name:
+            raise PPError('credential name mismatch: expected %r, got %r'
+                          % (self.name, creds.name))
+        for slot, key in (('current', self.key), ('prev', self.prev_key)):
+            if key is None:
+                continue
+            unlocked = key.unlock(creds)
+            if unlocked is not None:
+                return slot, unlocked
+        raise PPError('incorrect passphrase for %s' % self.name)
 
-@attr.s(frozen=True)
-class _Owner(object):
-    'represents an ownership relationship between a key-custodian and a key-domain'
-    _name = attr.ib()
-    _enc_domain_private_key = attr.ib()
+    def encrypt_for(self, data, info=b''):
+        'encrypt the passed bytes so that this key-custodian can decrypt'
+        if not self.key.is_pq:
+            raise PPError('custodian %s has a legacy (X25519) key; this release'
+                          ' does not encrypt to legacy keys' % self.name)
+        return self.key.seal(data, info)
 
-    @classmethod
-    def from_custodian_and_pkey(cls, key_custodian, pkey):
-        '''
-        create an ownership relationship based on a key_custodian
-        and decrypted private key
-        '''
-        return cls(key_custodian.name, key_custodian.encrypt_for(pkey.encode()))
+    def encrypt_for_prev(self, data, info=b''):
+        'encrypt the passed bytes to this custodian\'s previous key'
+        return self.prev_key.seal(data, info)
 
-    def decrypt_private_key_bytes(self, creds, key_custodian):
-        'decrypt the private key based on the passphrase'
-        return key_custodian.decrypt_as(creds, self._enc_domain_private_key)
-
-    @classmethod
-    def from_data(cls, name, encrypted_private_key_bytes):
-        return cls(name, _decode(encrypted_private_key_bytes))
-
-    def as_data(self):
-        return _encode(self._enc_domain_private_key)
+    def decrypt_as(self, creds, data, info=b''):
+        'decrypt the passed bytes that were encrypted for this key-custodian'
+        _, unlocked = self.unlock(creds)
+        return unlocked.open(data, info)
 
 
 def _err_map_attrib(item_name):
@@ -464,28 +582,53 @@ def _setitem(mapping, key, val):
 
 @attr.s(frozen=True)
 class _EncryptedKeyDomain(object):
-    'Represents a key domain with all values encrypted.'
+    '''
+    Represents a key domain with all values encrypted.
+
+    PQ format: the domain key is a 32-byte X-Wing seed; owners hold HPKE
+    wraps of it, bound to (domain, owner) via info; secrets are HPKE
+    ciphertexts bound to (domain, secret name). Legacy format: an X25519
+    keypair with SealedBox wraps and secrets.
+    '''
     _name = attr.ib()
+    _version = attr.ib()
     _pub_key = attr.ib()
     _secrets = _err_map_attrib('secret')
     _owners = _err_map_attrib('owner')
+    _owners_prev = attr.ib(default=attr.Factory(dict))
     annotations = attr.ib(default=attr.Factory(dict))
 
-    def _decrypt_private_key(self, key_custodian, creds):
-        return nacl.public.PrivateKey(
-            self._owners[creds.name].decrypt_private_key_bytes(
-                creds, key_custodian))
+    @property
+    def is_legacy(self):
+        return self._version == _V_LEGACY
+
+    def _unlock_with(self, custodian_name, slot, unlocked):
+        'open this domain with an unlocked custodian key: (domain key, raw seed)'
+        if slot == 'prev':
+            if custodian_name not in self._owners_prev:
+                raise PPError("%s's previous key cannot open %s; use the current passphrase"
+                              % (custodian_name, self._name))
+            wrap = self._owners_prev[custodian_name]
+        else:
+            wrap = self._owners[custodian_name]
+        seed = unlocked.open(wrap, _info(b'owner', self._name, custodian_name))
+        if self._version == _V_PQ:
+            return _UnlockedKey(_V_PQ, _xwing_private_key(seed)), seed
+        return _UnlockedKey(_V_LEGACY, nacl.public.PrivateKey(seed)), seed
+
+    def _unlock_domain(self, key_custodian, creds):
+        if creds.name not in self._owners:
+            raise PPError('{} is not an owner of {}'.format(creds.name, self._name))
+        slot, unlocked = key_custodian.unlock(creds)
+        return self._unlock_with(key_custodian.name, slot, unlocked)
+
+    def _decrypt_all(self, domain_key):
+        return {name: domain_key.open(blob, _info(b'secret', self._name, name)).decode('utf8')
+                for name, blob in self._secrets.items()}
 
     def get_decrypted(self, key_custodian, creds):
-        if creds.name not in self._owners:
-            raise PPError('{} is not an owner of {}'.format(
-                creds.name, self._name))
-        box = nacl.public.SealedBox(self._decrypt_private_key(
-            key_custodian, creds))
-        secrets = {}
-        for name, val in self._secrets.items():
-            secrets[name] = box.decrypt(val).decode('utf8')
-        return _KeyDomain(secrets)
+        domain_key, _ = self._unlock_domain(key_custodian, creds)
+        return _KeyDomain(self._decrypt_all(domain_key))
 
     def set_secret(self, name, value):
         'return a copy of the EncryptedKeyDomain with the new secret name/value'
@@ -496,8 +639,8 @@ class _EncryptedKeyDomain(object):
                              ' hyphens, and underscores, not: %r' % name)
 
         secrets = dict(self._secrets)
-        box = nacl.public.SealedBox(self._pub_key)
-        secrets[name] = box.encrypt(value.encode('utf8'))
+        secrets[name] = _SUITE.encrypt(value.encode('utf8'), _xwing_public_key(self._pub_key),
+                                       info=_info(b'secret', self._name, name))
         return attr.evolve(self, secrets=secrets)
 
     def add_secret(self, name, value):
@@ -515,14 +658,20 @@ class _EncryptedKeyDomain(object):
     def rm_secret(self, name):
         return attr.evolve(self, secrets=_deleted(self._secrets, name))
 
-    def add_owner(self, cur_creds, cur_key_custodian, new_key_custodian):
+    def add_owner(self, cur_creds, cur_custodian, new_custodian):
         'add a new owner based on a current owners credentials'
-        domain_private_key = self._decrypt_private_key(
-            cur_key_custodian, cur_creds)
+        if not new_custodian.key.is_pq:
+            raise PPError('custodian %s still has a legacy (X25519) key; they must run'
+                          ' `pprotect rotate stage` and the file must go through'
+                          ' `pprotect rotate apply` first' % new_custodian.name)
+        _, seed = self._unlock_domain(cur_custodian, cur_creds)
+        info = _info(b'owner', self._name, new_custodian.name)
         owners = dict(self._owners)
-        owners[new_key_custodian.name] = _Owner.from_custodian_and_pkey(
-            new_key_custodian, domain_private_key)
-        return attr.evolve(self, owners=owners)
+        owners[new_custodian.name] = new_custodian.encrypt_for(seed, info)
+        owners_prev = dict(self._owners_prev)
+        if new_custodian.prev_key is not None:
+            owners_prev[new_custodian.name] = new_custodian.encrypt_for_prev(seed, info)
+        return attr.evolve(self, owners=owners, owners_prev=owners_prev)
 
     def rm_owner(self, key_custodian_name):
         'remove owner, checking that domain has at least one user'
@@ -533,52 +682,96 @@ class _EncryptedKeyDomain(object):
             raise PPError(
                 "cannot delete last owner {} from {} "
                 "(secrets would be irretrievable)".format(key_custodian_name, self._name))
-        return attr.evolve(self, owners=_deleted(self._owners, key_custodian_name))
+        owners_prev = dict(self._owners_prev)
+        owners_prev.pop(key_custodian_name, None)
+        return attr.evolve(self, owners=_deleted(self._owners, key_custodian_name),
+                           owners_prev=owners_prev)
 
     def get_owner_names(self):
         return list(self._owners)
 
+    def without_prev_wraps(self, custodian_names):
+        'a copy without the previous-key wraps of the named custodians'
+        return attr.evolve(self, owners_prev={
+            name: wrap for name, wrap in self._owners_prev.items()
+            if name not in custodian_names})
+
+    @classmethod
+    def _build(cls, name, plain_secrets, owner_custodians, annotations):
+        'a fresh PQ domain: new seed, secrets encrypted, seed wrapped per owner'
+        seed = os.urandom(32)
+        private, pub_key = _xwing_keypair(seed)
+        public = private.public_key()
+        secrets = {
+            secret_name: _SUITE.encrypt(value.encode('utf8'), public,
+                                        info=_info(b'secret', name, secret_name))
+            for secret_name, value in plain_secrets.items()}
+        owners, owners_prev = {}, {}
+        for custodian in owner_custodians:
+            info = _info(b'owner', name, custodian.name)
+            owners[custodian.name] = custodian.encrypt_for(seed, info)
+            if custodian.prev_key is not None:
+                owners_prev[custodian.name] = custodian.encrypt_for_prev(seed, info)
+        return cls(name=name, version=_V_PQ, pub_key=pub_key, secrets=secrets,
+                   owners=owners, owners_prev=owners_prev, annotations=dict(annotations))
+
+    def rekeyed(self, plain_secrets, custodians):
+        '''a fresh PQ copy of this domain under a new domain key, wrapped to
+        each owner's current key (and previous key, when one exists)'''
+        return self._build(self._name, plain_secrets,
+                           [custodians[name] for name in self._owners],
+                           self.annotations)
+
     @classmethod
     def from_owner(cls, name, key_custodian):
         'create a new (empty) EncryptedKeyDomain with an initial owner'
-        domain_private_key = nacl.public.PrivateKey.generate()
-        return cls(
-            name=name,
-            pub_key=domain_private_key.public_key,
-            secrets={},
-            owners={
-                key_custodian.name:
-                    _Owner.from_custodian_and_pkey(
-                        key_custodian, domain_private_key)})
+        return cls._build(name, {}, [key_custodian], {})
 
     @classmethod
     def from_data(cls, name, data):
         'convert nested dict/list/str to instance'
+        meta = data['meta']
+        version, pub_key = _decode(meta['public-key'])
+        versions = {version}
+
+        def decode_map(mapping):
+            ret = {}
+            for key, val in mapping.items():
+                obj_version, ret[key] = _decode(val)
+                versions.add(obj_version)
+            return ret
+
+        secrets = decode_map({key[len('secret-'):]: val for key, val in data.items()
+                              if key.startswith('secret-')})
+        owners = decode_map(meta['owners'])
+        owners_prev = decode_map(meta.get('owners-prev', {}))
+        if len(versions) > 1 or (version == _V_LEGACY and owners_prev):
+            raise _MixedFormatError('domain %s' % name)
+        if version == _V_PQ:
+            _xwing_public_key(pub_key)
+        elif len(pub_key) != nacl.public.PublicKey.SIZE:
+            raise PPError('domain %s: invalid legacy (X25519) public key' % name)
         return cls(
-            name=name,
-            pub_key=nacl.public.PublicKey(
-                _decode(data['meta']['public-key'])),
-            owners={
-                name: _Owner.from_data(name, owner_data)
-                for name, owner_data in data['meta']['owners'].items()},
-            secrets={
-                name.split('secret-', 1)[1]: _decode(val)
-                for name, val in data.items()
-                if name.startswith('secret-')},
-            annotations={k: v for k, v in data['meta'].items() if k.startswith('x-')})
+            name=name, version=version, pub_key=pub_key, secrets=secrets,
+            owners=owners, owners_prev=owners_prev,
+            annotations={k: v for k, v in meta.items() if k.startswith('x-')})
 
     def as_data(self):
         'convert instance to nested dict/list/str'
-        data = { "secret-" + name: _encode(val)
-                 for name, val in self._secrets.items() }
-        # ensure keys go in sorted order
-        data = collections.OrderedDict(sorted(data.items()))
-        data['meta'] = collections.OrderedDict([
-            ("public-key", _encode(self._pub_key.encode())),
-            ("owners", collections.OrderedDict(
-                sorted([(name, owner.as_data()) for name, owner in self._owners.items()]))),
+        version = self._version
+        data = collections.OrderedDict(sorted(
+            ("secret-" + name, _encode(version, val))
+            for name, val in self._secrets.items()))
+        meta = collections.OrderedDict([
+            ("public-key", _encode(version, self._pub_key)),
+            ("owners", collections.OrderedDict(sorted(
+                (name, _encode(version, wrap)) for name, wrap in self._owners.items()))),
         ])
-        data['meta'].update(sorted(self.annotations.items()))
+        if self._owners_prev:
+            meta["owners-prev"] = collections.OrderedDict(sorted(
+                (name, _encode(version, wrap)) for name, wrap in self._owners_prev.items()))
+        meta.update(sorted(self.annotations.items()))
+        data['meta'] = meta
         return data
 
 
@@ -600,6 +793,13 @@ def _represent_ordereddict(dumper, data):
 
 ruamel.yaml.representer.RoundTripRepresenter.add_representer(
     collections.OrderedDict, _represent_ordereddict)
+
+
+def _name_list(names):
+    names = sorted(names)
+    if len(names) > 3:
+        return ', '.join(names[:3]) + ', ...'
+    return ', '.join(names)
 
 
 @attr.s(frozen=True)
@@ -652,8 +852,6 @@ class KeyFile(object):
                           % MAX_FILE_BYTES)
         cls._check_yaml_safety(bytes)
         contents = cls._yaml.load(bytes)
-        if _uses_pq_format(contents):
-            raise PPError(_PQ_FORMAT_MSG.format(path=path))
         try:
             _FILE_SCHEMA.validate(contents)
         except schema.SchemaError as se:
@@ -662,15 +860,38 @@ class KeyFile(object):
         log = contents.pop('audit-log')
         annotations = {key: contents.pop(key) for key in list(contents)
                        if key.startswith('x-')}
-        key_custodians = {
-            name: _KeyCustodian.from_data(name, val)
-            for name, val in contents.pop('key-custodians').items()}
-        encrypted_domains = {
-            name: _EncryptedKeyDomain.from_data(name, data)
-            for name, data in contents.items() }
+        try:
+            key_custodians = {
+                name: _KeyCustodian.from_data(name, val)
+                for name, val in contents.pop('key-custodians').items()}
+            encrypted_domains = {
+                name: _EncryptedKeyDomain.from_data(name, data)
+                for name, data in contents.items()}
+        except _MixedFormatError as mfe:
+            raise PPError(_MIXED_MSG.format(path=path, detail=mfe.args[0]))
+
+        # the ratchet: a PQ-format file never accepts legacy-format objects
+        legacy = ([name for name, dom in encrypted_domains.items() if dom.is_legacy]
+                  + [name for name, kc in key_custodians.items() if not kc.key.is_pq])
+        pq = ([name for name, dom in encrypted_domains.items() if not dom.is_legacy]
+              + [name for name, kc in key_custodians.items() if kc.key.is_pq])
+        if legacy and pq:
+            detail = 'legacy: %s; PQ: %s' % (_name_list(legacy), _name_list(pq))
+            raise PPError(_MIXED_MSG.format(path=path, detail=detail))
+
         return cls(
             path=path, domains=encrypted_domains,
             key_custodians=key_custodians, log=log, annotations=annotations)
+
+    @property
+    def is_legacy(self):
+        'True if this file uses the read-only legacy (X25519) format'
+        return (any(dom.is_legacy for dom in self._domains.values())
+                or any(not kc.key.is_pq for kc in self._key_custodians.values()))
+
+    def _require_writable(self, action):
+        if self.is_legacy:
+            raise PPError(_LEGACY_WRITE_MSG.format(action=action, path=self.path))
 
     def get_domain_names(self):
         return sorted(self._domains.keys())
@@ -703,8 +924,7 @@ class KeyFile(object):
         return text
 
     def _new_log(self, entry, *a, **kw):
-        cur_time_str = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        new_entry = cur_time_str + ' -- ' + (entry.format(*a, **kw))
+        new_entry = _now_str() + ' -- ' + (entry.format(*a, **kw))
         return self._log + [new_entry]
 
     def get_audit_log(self):
@@ -712,9 +932,17 @@ class KeyFile(object):
 
     def write(self):
         'write contents to file'
-        contents = self.get_contents()
+        data = self.get_contents().encode('utf8')
+        if len(data) > MAX_FILE_BYTES:
+            raise PPError(
+                'protected file at %s would be %d bytes, exceeding the %d-byte limit;'
+                ' refusing to write a file that could not be loaded. Nothing was written.'
+                ' Post-quantum (PQ) secrets take about 1.6 KB each: move some domains or'
+                ' secrets to another protected file (rm-secret and rm-domain work on'
+                ' legacy-format files too), then retry.'
+                % (self.path, len(data), MAX_FILE_BYTES))
         with atomic_save(self.path) as file:
-            file.write(contents.encode('utf8'))
+            file.write(data)
         return
 
     def add_domain(self, domain_name, key_custodian_name):
@@ -722,6 +950,7 @@ class KeyFile(object):
         return a copy with a new domain, empty but with one initial key custodian
         owner who can add other owners
         '''
+        self._require_writable('add domain %s' % domain_name)
         _check_domain_name(domain_name)
         if domain_name in self._domains:
             raise PPError('tried to add domain that already exists: {}'.format(domain_name))
@@ -744,6 +973,7 @@ class KeyFile(object):
 
     def set_secret(self, domain_name, name, value):
         'return a copy of the KeyFile with the given secret name and value added to a domain'
+        self._require_writable('set secret %s in %s' % (name, domain_name))
         domains = dict(self._domains)
         domains[domain_name] = self._domains[domain_name].set_secret(name, value)
         return attr.evolve(
@@ -752,6 +982,7 @@ class KeyFile(object):
 
     def add_secret(self, domain_name, name, value):
         'add a secret that doesnt exist yet'
+        self._require_writable('add secret %s in %s' % (name, domain_name))
         domains = dict(self._domains)
         domains[domain_name] = self._domains[domain_name].add_secret(name, value)
         return attr.evolve(
@@ -760,6 +991,7 @@ class KeyFile(object):
 
     def update_secret(self, domain_name, name, value):
         'update the value of a secret that already exists'
+        self._require_writable('update secret %s in %s' % (name, domain_name))
         domains = dict(self._domains)
         domains[domain_name] = self._domains[domain_name].update_secret(name, value)
         return attr.evolve(
@@ -779,10 +1011,11 @@ class KeyFile(object):
         Register a new key custodian owner of domain_name based on the
         credentials of an existing owner
         '''
+        self._require_writable('add owner %s to %s' % (key_custodian_name, domain_name))
         domains = dict(self._domains)
         domains[domain_name] = self._domains[domain_name].add_owner(
-            cur_creds=creds, cur_key_custodian=self._key_custodians[creds.name],
-            new_key_custodian=self._key_custodians[key_custodian_name])
+            cur_creds=creds, cur_custodian=self._key_custodians[creds.name],
+            new_custodian=self._key_custodians[key_custodian_name])
         return attr.evolve(
             self, domains=domains,
             log=self._new_log('{} added owner {} to {}',
@@ -802,26 +1035,31 @@ class KeyFile(object):
             log=self._new_log('removed owner {} from {}',
                 key_custodian_name, domain_name))
 
-    def add_key_custodian(self, creds, opslimit=None, memlimit=None):
+    def _add_custodian(self, custodian, log_entry):
+        'callers check for an existing name before paying for key derivation'
         key_custodians = dict(self._key_custodians)
-        if creds.name in key_custodians:
-            raise PPError(
-                'tried to add key custodian that already exists: {}'.format(creds.name))
-        key_custodians[creds.name] = _KeyCustodian.from_creds(creds, opslimit=opslimit, memlimit=memlimit)
+        key_custodians[custodian.name] = custodian
         return attr.evolve(
             self, key_custodians=key_custodians,
-            log=self._new_log('created key custodian {}', creds.name))
+            log=self._new_log(log_entry, custodian.name))
+
+    def add_key_custodian(self, creds, opslimit=None, memlimit=None):
+        self._require_writable('add key custodian %s' % creds.name)
+        if creds.name in self._key_custodians:
+            raise PPError(
+                'tried to add key custodian that already exists: {}'.format(creds.name))
+        return self._add_custodian(
+            _KeyCustodian.from_creds(creds, opslimit=opslimit, memlimit=memlimit),
+            'created key custodian {}')
 
     def add_raw_key_custodian(self, creds):
         'add a key custodian using a raw-key (P<64hex>P) passphrase, no KDF'
-        key_custodians = dict(self._key_custodians)
-        if creds.name in key_custodians:
+        self._require_writable('add key custodian %s' % creds.name)
+        if creds.name in self._key_custodians:
             raise PPError(
                 'tried to add key custodian that already exists: {}'.format(creds.name))
-        key_custodians[creds.name] = _KeyCustodian.from_raw_creds(creds)
-        return attr.evolve(
-            self, key_custodians=key_custodians,
-            log=self._new_log('created raw-key custodian {}', creds.name))
+        return self._add_custodian(_KeyCustodian.from_raw_creds(creds),
+                                   'created raw-key custodian {}')
 
     def rm_key_custodian(self, key_custodian_name):
         'remove key custodian and all domain ownerships'
@@ -843,28 +1081,25 @@ class KeyFile(object):
             self._key_custodians[creds.name], creds)
 
     def set_key_custodian_passphrase(self, creds, new_passphrase, opslimit=None, memlimit=None):
-        new_kc = _KeyCustodian.from_creds(Creds(creds.name, new_passphrase), opslimit=opslimit, memlimit=memlimit)
-        return self._replace_key_custodian(creds, new_kc, 'updated key custodian passphrase')
+        self._require_writable('change passphrase for %s' % creds.name)
+        new_key = _CustodianKey.new(Creds(creds.name, new_passphrase),
+                                    opslimit=opslimit, memlimit=memlimit)
+        return self._replace_key_custodian(creds, new_key, 'updated key custodian passphrase')
 
     def rekey_custodian(self, creds, new_creds, raw_key=False, opslimit=None, memlimit=None):
         '''Replace a custodian's key material entirely (new passphrase, new KDF type).
         The custodian name (email) must match between creds and new_creds.'''
+        self._require_writable('rekey custodian %s' % creds.name)
         if creds.name != new_creds.name:
             raise PPError('rekey requires same custodian name, got %s and %s' % (creds.name, new_creds.name))
-        if raw_key:
-            new_kc = _KeyCustodian.from_raw_creds(new_creds)
-        else:
-            new_kc = _KeyCustodian.from_creds(new_creds, opslimit=opslimit, memlimit=memlimit)
-        return self._replace_key_custodian(creds, new_kc, 'rekeyed custodian')
+        new_key = _CustodianKey.new(new_creds, raw_key=raw_key,
+                                    opslimit=opslimit, memlimit=memlimit)
+        return self._replace_key_custodian(creds, new_key, 'rekeyed custodian')
 
-    def _replace_key_custodian(self, creds, new_kc, log_action):
+    def _replace_key_custodian(self, creds, new_key, log_action):
         '''Internal: replace a custodian's key material and re-encrypt domain ownership.'''
         cur_kc = self._key_custodians[creds.name]
-        # a staged key is independent of the current one and survives;
-        # pwdkm-created described the key being replaced, so it is dropped
-        new_kc = attr.evolve(new_kc, next_pwdkm=cur_kc.next_pwdkm,
-                             next_created=cur_kc.next_created,
-                             annotations=cur_kc.annotations)
+        new_kc = attr.evolve(cur_kc, key=new_key, created=_now_str())
         key_custodians = dict(self._key_custodians)
         key_custodians[creds.name] = new_kc
         domains = dict(self._domains)
@@ -872,8 +1107,7 @@ class KeyFile(object):
         for name, domain in domains.items():
             if creds.name in domain.get_owner_names():
                 domains[name] = self._domains[name].add_owner(
-                    cur_creds=creds, cur_key_custodian=cur_kc,
-                    new_key_custodian=new_kc)
+                    cur_creds=creds, cur_custodian=cur_kc, new_custodian=new_kc)
                 updated.append(name)
         return attr.evolve(
             self, key_custodians=key_custodians, domains=domains,
@@ -887,8 +1121,8 @@ class KeyFile(object):
         except KeyError:
             return False
         try:
-            key_custodian.decrypt_as(creds, key_custodian.encrypt_for(b'\0'))
-        except Exception:  # TODO: what crypto error?
+            key_custodian.unlock(creds)
+        except PPError:
             return False
         return True
 
@@ -898,9 +1132,8 @@ class KeyFile(object):
                 if key_custodian_name in domain.get_owner_names()]
 
     def has_staged_key(self, key_custodian_name):
-        '''Whether the custodian carries a key staged by pocket_protector
-        26.5's `pprotect rotate stage` (preserved, never used, by this release).'''
-        return self._key_custodians[key_custodian_name].next_pwdkm is not None
+        'Whether the custodian has a staged key (`pprotect rotate stage`) waiting for rotate apply.'
+        return self._key_custodians[key_custodian_name].next_key is not None
 
     def migrate_owner(self, new_custodian_name, creds, domain_names=None):
         '''Add new_custodian_name as owner to all (or specified) domains owned by creds user.'''
@@ -923,23 +1156,180 @@ class KeyFile(object):
         Recommendation for Key Management, Part 1: General
         section 5.3.6 Cryptoperiod Recommendations for Specific Key Types
         '''
+        self._require_writable('rotate keys for domain %s' % domain_name)
         cur_domain = self._domains[domain_name]
-        key_custodian = self._key_custodians[creds.name]
-        cur_secrets = cur_domain.get_decrypted(key_custodian, creds)
-        new_domain = attr.evolve(
-            _EncryptedKeyDomain.from_owner(domain_name, key_custodian),
-            annotations=cur_domain.annotations)
-        for name, val in cur_secrets.items():
-            new_domain = new_domain.set_secret(name, val)
-        for owner_name in cur_domain.get_owner_names():
-            new_domain = new_domain.add_owner(
-                cur_creds=creds, cur_key_custodian=key_custodian,
-                new_key_custodian=self._key_custodians[owner_name])
+        cur_secrets = cur_domain.get_decrypted(self._key_custodians[creds.name], creds)
         domains = dict(self._domains)
-        domains[domain_name] = new_domain
+        domains[domain_name] = cur_domain.rekeyed(dict(cur_secrets), self._key_custodians)
         return attr.evolve(
             self, domains=domains,
             log=self._new_log('rotated key for domain {}', domain_name))
+
+    # Staged key rotation. A custodian stages a next key (stage_key); once
+    # every key is staged, an owner applies (apply_rotation): fresh domain
+    # keys, every secret re-encrypted, staged keys promoted. On a PQ file,
+    # replaced keys stay usable as previous keys until retired
+    # (retire_previous_keys). The first apply on a legacy file converts it
+    # to the PQ format.
+
+    def get_custodian_key_type(self, name):
+        "'raw' or 'argon2id'"
+        return self._key_custodians[name].key.kdf_type()
+
+    def stage_key(self, creds, new_passphrase=None, raw_key=None, opslimit=None, memlimit=None):
+        '''
+        Stage a new post-quantum (PQ) key for creds' custodian, replacing
+        any earlier staged key. It takes effect at the next apply. A blank
+        new_passphrase keeps the current one (the fresh salt still makes
+        the key new); raw_key=None keeps the current key type, and unset
+        KDF params keep the current ones.
+        '''
+        custodian = self._key_custodians[creds.name]
+        slot, _ = custodian.unlock(creds)
+        if slot != 'current':
+            raise PPError('stage requires your current passphrase, not the previous one')
+        cur_key = custodian.key
+        if raw_key is None:
+            raw_key = cur_key.raw_key
+        if cur_key.raw_key and not raw_key and not new_passphrase:
+            raise PPError('choose a new passphrase when changing a raw key to a passphrase key')
+        if not raw_key and not cur_key.raw_key and opslimit is None and memlimit is None:
+            # v0 keys have None params: the module defaults, now stored explicitly
+            opslimit, memlimit = cur_key.opslimit, cur_key.memlimit
+        next_key = _CustodianKey.new(Creds(creds.name, new_passphrase or creds.passphrase),
+                                     raw_key=raw_key, opslimit=opslimit, memlimit=memlimit)
+        staged = attr.evolve(custodian, next_key=next_key, next_created=_now_str())
+        return attr.evolve(
+            self, key_custodians=_setitem(self._key_custodians, creds.name, staged),
+            log=self._new_log('staged new key for {}', creds.name))
+
+    def get_rotation_status(self):
+        '''
+        {'format': 'legacy' | 'pq',
+         'custodians': [{'name', 'key_format', 'created', 'staged_created',
+                         'previous_created'}, ...],
+         'blockers': [str, ...],
+         'dropped_at_apply': [name, ...]}
+
+        dropped_at_apply: on a legacy file, custodians with an unstaged
+        legacy key who own no domains; apply removes them, since a legacy
+        key cannot stay in a PQ-format file.
+        '''
+        is_legacy = self.is_legacy
+        custodians, unstaged, prev_blockers, dropped = [], [], [], []
+        for name in sorted(self._key_custodians):
+            kc = self._key_custodians[name]
+            custodians.append({
+                'name': name,
+                'key_format': 'pq' if kc.key.is_pq else 'legacy',
+                'created': kc.created,
+                'staged_created': kc.next_created,
+                'previous_created': kc.prev_created})
+            if is_legacy and not kc.key.is_pq and kc.next_key is None:
+                owned = sorted(self.get_custodian_domains(name))
+                if owned:
+                    unstaged.append(
+                        '%s has not staged a key and owns %s: they run `pprotect rotate stage`,'
+                        ' or an owner removes them with `pprotect rm-owner`'
+                        % (name, ', '.join(owned)))
+                else:
+                    dropped.append(name)
+            if kc.prev_key is not None:
+                prev_blockers.append('%s still has a previous key: run `pprotect rotate retire` first'
+                                     % name)
+        return {'format': 'legacy' if is_legacy else 'pq',
+                'custodians': custodians,
+                'blockers': unstaged + prev_blockers,
+                'dropped_at_apply': dropped}
+
+    def apply_rotation(self, creds_list):
+        '''
+        Rotate the whole file: promote every staged key, give every domain
+        a fresh PQ domain key, and re-encrypt every secret. creds_list must
+        cover at least one owner of every domain. On a legacy file this is
+        the conversion to the post-quantum (PQ) format.
+        '''
+        status = self.get_rotation_status()
+        if status['blockers']:
+            raise PPError('cannot apply rotation:\n  - ' + '\n  - '.join(status['blockers']))
+        was_legacy = status['format'] == 'legacy'
+
+        unlocked = collections.OrderedDict()
+        for creds in creds_list:
+            if creds.name in unlocked:
+                continue
+            slot, key = self._key_custodians[creds.name].unlock(creds)
+            if slot != 'current':
+                raise PPError('incorrect passphrase for %s' % creds.name)
+            unlocked[creds.name] = key
+
+        uncovered = [name for name, domain in self._domains.items()
+                     if not any(owner in unlocked for owner in domain.get_owner_names())]
+        if uncovered:
+            raise PPError('rotation needs credentials from an owner of: '
+                          + ', '.join(sorted(uncovered)))
+
+        plain = {}
+        for name, domain in self._domains.items():
+            owner = next(owner for owner in unlocked if owner in domain.get_owner_names())
+            domain_key, _ = domain._unlock_with(owner, 'current', unlocked[owner])
+            plain[name] = domain._decrypt_all(domain_key)
+
+        custodians, promoted = {}, []
+        for name, kc in self._key_custodians.items():
+            if kc.next_key is not None:
+                # a legacy key is never kept as a previous key
+                keep = kc.key.is_pq
+                kc = attr.evolve(
+                    kc, key=kc.next_key, created=kc.next_created,
+                    next_key=None, next_created=None,
+                    prev_key=kc.key if keep else None,
+                    prev_created=kc.created if keep else None)
+                promoted.append(name)
+            custodians[name] = kc
+
+        result = self
+        if was_legacy:
+            for name in status['dropped_at_apply']:
+                del custodians[name]
+                result = attr.evolve(result, log=result._new_log(
+                    'removed unstaged key custodian {} (legacy key, owned no domains)', name))
+
+        domains = {name: domain.rekeyed(plain[name], custodians)
+                   for name, domain in self._domains.items()}
+        result = attr.evolve(
+            result, key_custodians=custodians, domains=domains,
+            log=result._new_log('applied key rotation (domains: {}; promoted keys: {})',
+                                ', '.join(sorted(domains)) or 'none',
+                                ', '.join(sorted(promoted)) or 'none'))
+        if was_legacy:
+            result = attr.evolve(result, log=result._new_log(
+                'converted to post-quantum (PQ) format'))
+        return result
+
+    def retire_previous_keys(self, names=None):
+        '''
+        Delete previous custodian keys and their domain wraps, ending the
+        overlap after an apply. names=None retires every previous key.
+        '''
+        if names is None:
+            names = sorted(name for name, kc in self._key_custodians.items()
+                           if kc.prev_key is not None)
+            if not names:
+                raise PPError('no previous keys to retire')
+        custodians = dict(self._key_custodians)
+        for name in names:
+            kc = self._key_custodians[name]
+            if kc.prev_key is None:
+                raise PPError('%s has no previous key' % name)
+            custodians[name] = attr.evolve(kc, prev_key=None, prev_created=None)
+        result = attr.evolve(
+            self, key_custodians=custodians,
+            domains={name: domain.without_prev_wraps(names)
+                     for name, domain in self._domains.items()})
+        for name in names:
+            result = attr.evolve(result, log=result._new_log('retired previous key for {}', name))
+        return result
 
     def truncate_audit_log(self, max_keep):
         max_keep = int(max_keep)

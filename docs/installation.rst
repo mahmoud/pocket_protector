@@ -8,7 +8,8 @@ PocketProtector requires **Python 3.10 or newer**.
 
 Dependencies are installed automatically:
 
-* `PyNaCl <https://pynacl.readthedocs.io/>`_ -- cryptographic operations (Curve25519, Argon2id)
+* `cryptography <https://cryptography.io/>`_ -- cryptographic operations (HPKE with X-Wing, Argon2id)
+* `PyNaCl <https://pynacl.readthedocs.io/>`_ -- reading legacy-format (X25519) files
 * `ruamel.yaml <https://yaml.readthedocs.io/>`_ -- YAML parsing and serialization
 * `attrs <https://www.attrs.org/>`_ -- data classes
 * vendored ``boltons`` utilities (``pocket_protector._vendor``, BSD-licensed, copied from boltons 25.0.0) -- atomic saves and ordered multidict

@@ -17,9 +17,11 @@ the root level. Each domain stores data encrypted by a keypair:
   owners are known as *key custodians*, and their private keys are
   protected by passphrases.
 
-This is a two-key encryption scheme built on NaCl's ``SealedBox``
-(Curve25519 + XSalsa20-Poly1305). Passphrases are processed through
-Argon2id key derivation.
+New files use the post-quantum (PQ) format: HPKE with X-Wing
+(ML-KEM-768 + X25519), HKDF-SHA256 and ChaCha20-Poly1305. Older files use the legacy
+format, NaCl's ``SealedBox`` (Curve25519 + XSalsa20-Poly1305), which
+this release reads but no longer writes. Passphrases are processed
+through Argon2id key derivation.
 
 
 File structure
@@ -46,8 +48,10 @@ The ``protected.yaml`` file is a self-contained YAML document:
    key-custodians:
      alice@example.com:
        pwdkm: <base64>
+       pwdkm-created: '2026-01-01T00:00:00Z'
      tom@example.com:
        pwdkm: <base64>
+       pwdkm-created: '2026-01-01T00:00:00Z'
    audit-log:
    - "2026-01-01T00:00:00Z -- created key custodian tom@example.com"
    - "2026-01-01T00:00:01Z -- created domain dev with owner tom@example.com"
@@ -55,11 +59,11 @@ The ``protected.yaml`` file is a self-contained YAML document:
 All state PocketProtector needs to operate is included in this file. The
 file is designed for ``git diff``, ``git blame``, and ``git log``.
 
-Since 26.4.4 the loader also accepts, and preserves without interpreting,
-the keys written by 26.5's staged key rotation (``pwdkm-created``,
-``pwdkm-next`` and ``pwdkm-next-created`` under a custodian) and ``x-*``
-annotation keys at the root, under a custodian, and in a domain's
-``meta``. Every other key is still rejected. See :doc:`rotation`.
+Custodian entries may also carry a staged key (``pwdkm-next``) and a
+previous key (``pwdkm-prev``), each with a ``-created`` timestamp; see
+:doc:`rotation`. Keys starting with ``x-`` at the root, under a
+custodian, or in a domain's ``meta`` are annotations: preserved on every
+write, never interpreted. Every other key is rejected.
 
 ``audit-log`` entries are unauthenticated free-form strings: anyone
 with write access to ``protected.yaml`` can add, edit, or remove
@@ -71,23 +75,23 @@ changed what (AUDIT-INTEG-001).
 Cryptographic details
 ---------------------
 
-* **Key derivation**: Argon2id via PyNaCl. Three modes:
+* **Key derivation**: Argon2id via pyca/cryptography (byte-identical to
+  libsodium's ``crypto_pwhash_argon2id``, which earlier releases used
+  through PyNaCl). Three modes:
 
-  * ``hard`` (default): ``OPSLIMIT_SENSITIVE``, ``MEMLIMIT_MODERATE`` --
-    ~0.8s, 256 MB
-  * ``fast``: ``OPSLIMIT_INTERACTIVE``, ``MEMLIMIT_INTERACTIVE`` --
-    ~0.1s, 64 MB
+  * ``hard`` (default): opslimit 4, memlimit 256 MiB -- ~0.8s
+  * ``fast``: opslimit 2, memlimit 64 MiB -- ~0.1s
   * ``raw``: No KDF. A 256-bit random key is used directly. Format:
     ``P<64 hex chars>P``. Format validation checks shape, not entropy; key
     strength depends on its randomness source, so use the built-in
     ``os.urandom``-backed generator rather than hand-crafted hex.
 
-  Stored v1 KDF costs are checked when the file is loaded, before any key
-  derivation. The maximum ``opslimit`` is **4** and the maximum ``memlimit``
-  is **1,073,741,824 bytes (1 GiB)**, matching PyNaCl's
-  ``argon2id.OPSLIMIT_SENSITIVE`` and ``argon2id.MEMLIMIT_SENSITIVE``.
-  Exceeding either ceiling raises ``PPError``; costs are never silently
-  clamped because that would change the derived key.
+  Stored KDF costs (pwdkm v1 and v3) are checked when the file is loaded,
+  before any key derivation. The maximum ``opslimit`` is **4** and the
+  maximum ``memlimit`` is **1,073,741,824 bytes (1 GiB)**. Exceeding either
+  ceiling raises ``PPError``; costs are never silently clamped because that
+  would change the derived key. Costs below opslimit 1 or memlimit 8192
+  bytes are always refused.
 
   For a trusted file that intentionally uses higher costs, set
   ``PPROTECT_TRUST_KDF_PARAMS=1`` before loading it. Only ``1``,
@@ -99,20 +103,40 @@ Cryptographic details
 
 * **Salt construction (accepted as-is)**: the effective Argon2id salt
   for each custodian is ``sha512(salt ‖ custodian name)[:16]`` -- 16
-  bytes, the RFC 9106 salt width, carrying 64 random bits
-  (``os.urandom(8)``) plus the per-custodian name. Salts require
-  uniqueness, not secrecy; this construction is deterministic per
-  custodian name by design, and the audit finding (KDF-SALT-001) is
-  accepted rather than changed.
+  bytes, the RFC 9106 salt width, carrying the stored random salt
+  (``os.urandom(16)`` for PQ keys, ``os.urandom(8)`` for legacy keys)
+  plus the per-custodian name. Salts require uniqueness, not secrecy;
+  this construction is deterministic per custodian name by design, and
+  the audit finding (KDF-SALT-001) is accepted rather than changed.
 
-* **Encryption**: NaCl ``SealedBox`` (Curve25519 public key encryption)
+* **Encryption**: HPKE with X-Wing (ML-KEM-768 + X25519) for PQ-format
+  files; NaCl ``SealedBox`` (X25519) is read-only for legacy-format files.
+  A custodian's 32-byte KDF output is their X-Wing seed; a domain key is a
+  random 32-byte X-Wing seed, wrapped to each owner.
 * **Secret storage**: Each secret is encrypted with the domain's public
   key. Only domain owners (who hold the private key, encrypted under
-  their passphrase) can decrypt.
+  their passphrase) can decrypt. In the PQ format, the HPKE ``info``
+  binds each secret to its domain and name, and each owner wrap to its
+  domain and owner, so ciphertext moved elsewhere in the file fails to
+  decrypt.
 * **Versioned binary format**: Key material is prefixed with a version
-  byte (v0, v1, v2) for forward compatibility. Custodian ``pwdkm`` payloads
-  must be exactly 41 bytes for v0/v2 or 49 bytes for v1 after Base64
-  decoding; both truncated payloads and trailing bytes raise ``PPError``.
+  byte for forward compatibility: object version 0 is legacy, 3 is PQ.
+  Custodian ``pwdkm`` payloads must be exactly 41 bytes for v0/v2,
+  49 bytes for v1, or 1242 bytes for v3 (PQ) after Base64 decoding; both
+  truncated payloads and trailing bytes raise ``PPError``.
+
+
+Formats and key rotation
+------------------------
+
+Legacy-format files are read-only; ``pprotect rotate stage`` and
+``pprotect rotate apply`` move them to the PQ format, and the same
+commands handle routine key rotation afterwards. A file never mixes the
+two formats. See :doc:`rotation`, which covers the 2026-12-01 NSA
+advisory (`PDF
+<https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF>`_)
+and `Filippo Valsorda's reading of it
+<https://words.filippo.io/nsa-advisory/>`_ that prompted the change.
 
 
 Threat model
@@ -150,7 +174,8 @@ The file is designed for use alongside VCS tools:
 Supply chain
 ------------
 
-Direct runtime dependencies are attrs, PyNaCl, ruamel.yaml, schema, and
+Direct runtime dependencies are attrs, cryptography (pyca), PyNaCl
+(legacy-format reads only), ruamel.yaml, schema, and
 face, plus vendored boltons code (``pocket_protector/_vendor``,
 BSD-licensed, copied verbatim from boltons 25.0.0 -- the exact
 artifact an OSTIF audit reviewed). pocket_protector, face, and boltons
