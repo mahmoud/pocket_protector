@@ -225,6 +225,11 @@ def test_pq_rotation_overlap_and_retire(tmp_path, _fast_crypto):
     for creds in (MH_PQ, mh_2):
         for domain in ('dev', 'prod'):
             assert dict(kf.decrypt_domain(domain, creds)) == fx['secrets'][domain]
+    # a grant made during the overlap also opens with the previous passphrase
+    granted = _reload(kf.add_owner('ops', MH_PQ.name, fx['kurt']))
+    for creds in (MH_PQ, mh_2):
+        assert dict(granted.decrypt_domain('ops', creds)) == fx['secrets']['ops']
+    assert 'owners-prev' not in granted.retire_previous_keys().get_contents()
     with pytest.raises(file_keys.PPError, match='current passphrase, not the previous'):
         kf.stage_key(MH_PQ)
 

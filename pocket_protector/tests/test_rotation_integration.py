@@ -200,6 +200,12 @@ def test_pq_rotation_overlap_and_retire(tmp_path):
     cc.run(['pprotect', 'rotate', 'apply'])
     for creds in (mh_1, mh_2):
         assert _decrypt(tmp_path, creds, 'dev') == {'token': 'tok-value'}
+    # a domain granted during the overlap opens with the previous passphrase too
+    cc.run(['pprotect', 'add-domain'], input=['prod'])
+    cc.run(['pprotect', 'add-secret'], input=['prod', 'token', 'prod-value'])
+    cc.run(['pprotect', 'add-owner'], input=['prod', MH.name])
+    for creds in (mh_1, mh_2):
+        assert _decrypt(tmp_path, creds, 'prod') == {'token': 'prod-value'}
 
     status = _status(tmp_path)
     assert 'previous key' in status and 'apply: blocked' in status

@@ -665,10 +665,13 @@ class _EncryptedKeyDomain(object):
                           ' `pprotect rotate stage` and the file must go through'
                           ' `pprotect rotate apply` first' % new_custodian.name)
         _, seed = self._unlock_domain(cur_custodian, cur_creds)
+        info = _info(b'owner', self._name, new_custodian.name)
         owners = dict(self._owners)
-        owners[new_custodian.name] = new_custodian.encrypt_for(
-            seed, _info(b'owner', self._name, new_custodian.name))
-        return attr.evolve(self, owners=owners)
+        owners[new_custodian.name] = new_custodian.encrypt_for(seed, info)
+        owners_prev = dict(self._owners_prev)
+        if new_custodian.prev_key is not None:
+            owners_prev[new_custodian.name] = new_custodian.encrypt_for_prev(seed, info)
+        return attr.evolve(self, owners=owners, owners_prev=owners_prev)
 
     def rm_owner(self, key_custodian_name):
         'remove owner, checking that domain has at least one user'
