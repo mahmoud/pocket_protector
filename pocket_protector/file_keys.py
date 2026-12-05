@@ -929,9 +929,17 @@ class KeyFile(object):
 
     def write(self):
         'write contents to file'
-        contents = self.get_contents()
+        data = self.get_contents().encode('utf8')
+        if len(data) > MAX_FILE_BYTES:
+            raise PPError(
+                'protected file at %s would be %d bytes, exceeding the %d-byte limit;'
+                ' refusing to write a file that could not be loaded. Nothing was written.'
+                ' Post-quantum (PQ) secrets take about 1.6 KB each: move some domains or'
+                ' secrets to another protected file (rm-secret and rm-domain work on'
+                ' legacy-format files too), then retry.'
+                % (self.path, len(data), MAX_FILE_BYTES))
         with atomic_save(self.path) as file:
-            file.write(contents.encode('utf8'))
+            file.write(data)
         return
 
     def add_domain(self, domain_name, key_custodian_name):

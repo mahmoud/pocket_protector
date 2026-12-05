@@ -13,7 +13,7 @@ import pytest
 import ruamel.yaml
 from face import CommandChecker
 
-from pocket_protector import cli
+from pocket_protector import cli, file_keys
 from pocket_protector.file_keys import Creds
 from pocket_protector.tests.test_file_keys import LEGACY_FIXTURE
 
@@ -168,6 +168,21 @@ def test_laggard_removed_with_rm_owner(tmp_path):
             in res.stdout)
     assert BOT.name not in _load(tmp_path)['key-custodians']
     assert _decrypt(tmp_path, MH_PQ, 'prod') == SECRETS['prod']
+
+
+def test_apply_refuses_oversized_result(tmp_path, monkeypatch):
+    _legacy(tmp_path)
+    for who in ('kurt', 'mh', 'bot'):
+        _stage(tmp_path, who)
+    path = tmp_path / 'protected.yaml'
+    staged = path.read_bytes()
+    # the staged fixture is about 7.8 KB; its PQ conversion is about 25 KB
+    monkeypatch.setattr(file_keys, 'MAX_FILE_BYTES', 10000)
+    res = _cc(tmp_path, KURT).fail_1(['pprotect', 'rotate', 'apply'],
+                                     input=[MH.name, MH.passphrase])
+    assert 'refusing to write' in _out(res)
+    assert path.read_bytes() == staged
+    assert 'format: legacy (X25519)' in _status(tmp_path)
 
 
 def test_pq_rotation_overlap_and_retire(tmp_path):

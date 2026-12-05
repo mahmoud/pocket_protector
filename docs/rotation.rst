@@ -252,3 +252,12 @@ passwords, new API keys), not just the keys protecting them.
 
 PQ objects are larger: about 1.6 KB per secret, against about 100
 bytes before.
+
+A protected file is capped at 10 MiB, which is room for about 6,000 PQ
+secrets. An apply, or any other write, that would go over the cap is
+refused and leaves the file untouched. To convert a larger legacy file,
+split it first: create a second protected file with
+``pprotect init --file``, add the domains and secrets you are moving to
+it, delete them from the original with ``pprotect rm-secret`` or
+``pprotect rm-domain`` (both work on legacy files), then run
+``pprotect rotate apply`` again.
