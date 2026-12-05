@@ -9,8 +9,9 @@ scheme (`YY.MINOR.MICRO`).
 Check this page when upgrading, we strive to keep the updates
 summarized and readable.
 
-26.5.0 (unreleased)
--------------------
+26.5.0
+------
+*(December 4, 2026)*
 
 * New post-quantum (PQ) file format: HPKE with X-Wing (ML-KEM-768 +
   X25519), prompted by the 2026-12-01 NSA advisory. Files from earlier
@@ -23,6 +24,9 @@ summarized and readable.
   key rotation with a two-key overlap until `retire`.
 * Argon2id now runs through pyca/cryptography (`cryptography>=48` is a new
   dependency); derived keys are unchanged.
+* Writes that would make a protected file larger than the 10 MiB load
+  limit are refused and leave the file untouched. PQ secrets take about
+  1.6 KB each; split larger legacy files before `rotate apply`.
 
 26.4.4
 ------
